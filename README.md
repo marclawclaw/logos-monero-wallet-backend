@@ -41,6 +41,19 @@ gate authenticated it, and `send_status` and `list_sends` report it, so an appro
 prepared the transaction it is asked to broadcast. `cancel_send` is the requester's or an
 approver's: request ids are sequential, so any other module is refused as `not authorized`.
 
+**Automation (testnet).** A custodian may grant a module automation on one wallet:
+`grant_automation({ wallet, module, scope: "duties" | "duties+payouts", expiresAt? })`. While the
+wallet is open, that module may then call `tx_key`, `received_outputs`, `signed_key_images`,
+`sign_message`, `view_secret` and `prepare_payout` on it without the password. With
+`duties+payouts` it may also `confirm_send` the payouts it prepared itself. A payout is exactly one
+transaction for exactly its amount, with change back to the same wallet. A wallet with a grant is
+**hot, its funds at risk**: `automation_status()` and the `automation_changed` event report each
+grant with `hot: true`, so the wallet app shows it with a Revoke button (`revoke_automation`). This
+needs marclawclaw's fork of the wallet core, which this fork's flake pins. The roles, the testnet
+trust model (any module can still call the core directly, `configure` is ungated, role holders are
+self-declared module names) and the mainnet plan on Logos core's per-method capability grants are
+in [docs/automation.md](docs/automation.md).
+
 **Use Tor for** (`all`, `identifying` or `none`) is the node module's setting, per network;
 `tor_use()` relays the active network's, with `torUseChosen` and `existing`, for the first-run
 screen. `set_tor_use(mode)` sets it for the active network. It is a

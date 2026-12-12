@@ -3,7 +3,8 @@
 //! undifferentiated bag covering the shells and every relayed CLI token), and a method the
 //! registry does not name is refused outright — a typo fails closed, never falls through ungated.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 /// Default custodian — the surface that takes the wallet password and shows a seed: the wallet
 /// app's backend, which runs as a core module under this name. The app's view reaches the
@@ -138,6 +139,8 @@ pub const CUSTODIAN_METHODS: &[&str] = &[
     // Which daemon the wallet talks to is a privacy and trust decision, and it is device-wide:
     // it belongs with opening a wallet, not with spending from one. So is what goes over Tor.
     "set_node_config", "set_tor_use", "set_local_sends",
+    // Handing a wallet's duties to a module makes it hot: the person's decision, through the app.
+    "grant_automation", "revoke_automation",
 ];
 
 /// Approver-only: the one decision that moves money. Governs BROADCAST — the engine signed at build.
@@ -169,6 +172,183 @@ pub fn requester_admits(caller: &Caller) -> bool {
 /// named module cancel would let one app withdraw another's payment by guessing `s1`, `s2`, ...
 pub fn canceller_admits(requester: &str, approvers: &[String], caller: &Caller) -> bool {
     (!requester.is_empty() && caller.named() == Some(requester)) || holds_any_role(approvers, caller)
+}
+
+// ── Automation: a module doing an operator's duties on ONE wallet ────────────────────────────
+//
+// A custodian grants a named module automation on a named wallet. While the custodian has that
+// wallet open, the module may call AUTOMATION_METHODS for it without a password; with payouts in
+// its scope it may also confirm the payouts it prepared itself. Per wallet: a grant on one wallet
+// admits nothing on another. A wallet with a grant is HOT — its funds are at risk from that
+// module — and automation_status says so for the app to show, with Revoke.
+//
+// Testnet only, and shaped to be replaced: each (wallet, module, method set, expiry) here is one
+// per-method capability grant under LOGOS-MODULE-CAPABILITY-AUTHORITY. See docs/automation.md.
+
+/// What a grant lets the module do. `duties`: AUTOMATION_METHODS. `duties+payouts`: those, and
+/// confirming its own payouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Scope {
+    #[serde(rename = "duties")]
+    Duties,
+    #[serde(rename = "duties+payouts")]
+    DutiesPayouts,
+}
+
+impl Scope {
+    pub fn parse(s: &str) -> Option<Scope> {
+        match s { "duties" => Some(Scope::Duties), "duties+payouts" => Some(Scope::DutiesPayouts), _ => None }
+    }
+    pub fn name(self) -> &'static str {
+        match self { Scope::Duties => "duties", Scope::DutiesPayouts => "duties+payouts" }
+    }
+    pub fn payouts(self) -> bool { self == Scope::DutiesPayouts }
+}
+
+/// One module's automation on one wallet. Times are Unix seconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub wallet: String,
+    pub module: String,
+    pub scope: Scope,
+    #[serde(rename = "grantedAt")]
+    pub granted_at: u64,
+    #[serde(rename = "expiresAt", default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+impl Grant {
+    /// In force at `now`: no expiry, or not reached yet. An expired grant admits nothing even
+    /// before the reactor drops it.
+    pub fn live(&self, now: u64) -> bool { self.expires_at.map_or(true, |e| now < e) }
+
+    pub fn to_json(&self) -> Value {
+        json!({ "wallet": self.wallet, "module": self.module, "scope": self.scope.name(),
+                "grantedAt": self.granted_at, "expiresAt": self.expires_at })
+    }
+}
+
+/// The calls a grant admits, on its wallet only. Custodians may call them too, on any open wallet.
+pub const AUTOMATION_METHODS: &[&str] = &[
+    "tx_key", "received_outputs", "signed_key_images", "sign_message", "view_secret",
+    // Building a payout spends nothing: with `duties` an approver still confirms it.
+    "prepare_payout",
+];
+
+/// `grant_automation`'s document: `{ wallet, module, scope, expiresAt? }`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantWire {
+    wallet: String,
+    module: String,
+    scope: String,
+    #[serde(rename = "expiresAt", default)]
+    expires_at: Option<u64>,
+}
+
+/// The saved grants (`automation.json`): `{ grants: [Grant] }`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutomationFile {
+    grants: Vec<Grant>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Automation {
+    grants: Vec<Grant>,
+}
+
+impl Automation {
+    pub fn grants(&self) -> &[Grant] { &self.grants }
+
+    /// A saved `automation.json`. Unreadable is refused: the caller then serves no grants, the
+    /// fail-closed direction.
+    pub fn from_saved(text: &str) -> Result<Self, String> {
+        let f: AutomationFile = serde_json::from_str(text).map_err(|e| format!("bad automation file: {e}"))?;
+        Ok(Self { grants: f.grants })
+    }
+
+    pub fn to_saved(&self) -> String {
+        serde_json::to_string_pretty(&AutomationFile { grants: self.grants.clone() }).unwrap_or_else(|_| "{\"grants\":[]}".into())
+    }
+
+    /// Grant `{ wallet, module, scope, expiresAt? }` at `now`. Granting a module again on the same
+    /// wallet replaces its grant (scope, expiry, and when it was granted).
+    pub fn grant(&mut self, grant_json: &str, now: u64) -> Result<Grant, String> {
+        let w: GrantWire = serde_json::from_str(grant_json).map_err(|e| format!("bad grant: {e}"))?;
+        let wallet = w.wallet.trim().to_string();
+        let module = w.module.trim().to_string();
+        if crate::model::bad_wallet_name(&wallet) { return Err("bad wallet name".into()); }
+        if module.is_empty() || module.chars().any(char::is_whitespace) { return Err("bad module name".into()); }
+        let scope = Scope::parse(&w.scope).ok_or_else(|| format!("unknown scope {:?}: duties or duties+payouts", w.scope))?;
+        if let Some(e) = w.expires_at { if e <= now { return Err("expiresAt is not in the future".into()); } }
+        let g = Grant { wallet, module, scope, granted_at: now, expires_at: w.expires_at };
+        self.grants.retain(|o| !(o.wallet == g.wallet && o.module == g.module));
+        self.grants.push(g.clone());
+        Ok(g)
+    }
+
+    /// Revoke `module`'s grant on `wallet`, or every grant on it when `module` is empty. Returns
+    /// what went.
+    pub fn revoke(&mut self, wallet: &str, module: &str) -> Vec<Grant> {
+        let (gone, kept): (Vec<Grant>, Vec<Grant>) = self.grants.drain(..)
+            .partition(|g| g.wallet == wallet && (module.is_empty() || g.module == module));
+        self.grants = kept;
+        gone
+    }
+
+    /// Drop the grants expired at `now`; returns them.
+    pub fn expire(&mut self, now: u64) -> Vec<Grant> {
+        let (gone, kept): (Vec<Grant>, Vec<Grant>) = self.grants.drain(..).partition(|g| !g.live(now));
+        self.grants = kept;
+        gone
+    }
+
+    /// The caller's grant on `wallet`, if it is a plainly-named module holding a live one.
+    pub fn held(&self, wallet: &str, caller: &Caller, now: u64) -> Option<&Grant> {
+        let name = caller.named()?;
+        if wallet.is_empty() { return None; }
+        self.grants.iter().find(|g| g.wallet == wallet && g.module == name && g.live(now))
+    }
+
+    /// The caller's live grants, on any wallet.
+    pub fn held_by(&self, caller: &Caller, now: u64) -> Vec<&Grant> {
+        match caller.named() {
+            Some(n) => self.grants.iter().filter(|g| g.module == n && g.live(now)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// `automation_status()`'s body: every live grant, each `hot: true`; `open` when its wallet
+    /// is the one open now.
+    pub fn status_json(&self, now: u64, open_wallet: &str) -> Value {
+        let grants: Vec<Value> = self.grants.iter().filter(|g| g.live(now)).map(|g| {
+            let mut v = g.to_json();
+            v["hot"] = json!(true);
+            v["open"] = json!(!open_wallet.is_empty() && g.wallet == open_wallet);
+            v
+        }).collect();
+        json!({ "grants": grants })
+    }
+}
+
+/// An automation call on `wallet`: a custodian (any wallet), or a module holding a live grant on
+/// that wallet. A method the registry does not name is refused, as everywhere.
+pub fn automation_admits(method: &str, wallet: &str, custodians: &[String], automation: &Automation, caller: &Caller, now: u64) -> bool {
+    AUTOMATION_METHODS.contains(&method)
+        && !wallet.is_empty()
+        && (holds_any_role(custodians, caller) || automation.held(wallet, caller, now).is_some())
+}
+
+/// A module confirming a send without the approver role: only a payout (a send bound to a wallet,
+/// built by prepare_payout) that it requested itself, on a wallet where it holds a live grant
+/// with payouts in scope.
+pub fn payout_confirm_admits(requester: &str, payout_wallet: Option<&str>, automation: &Automation, caller: &Caller, now: u64) -> bool {
+    let Some(wallet) = payout_wallet else { return false };
+    !requester.is_empty()
+        && caller.named() == Some(requester)
+        && automation.held(wallet, caller, now).is_some_and(|g| g.scope.payouts())
 }
 
 #[cfg(test)]
@@ -308,6 +488,173 @@ mod tests {
     #[test]
     fn the_registries_do_not_overlap() {
         for c in CUSTODIAN_METHODS { assert!(!APPROVER_METHODS.contains(c) && !SESSION_METHODS.contains(c)); }
+        for a in AUTOMATION_METHODS {
+            assert!(!CUSTODIAN_METHODS.contains(a) && !APPROVER_METHODS.contains(a) && !SESSION_METHODS.contains(a), "{a}");
+        }
         let _ = holders(&["x"]);
+    }
+
+    // ── Automation ──────────────────────────────────────────────────────────────────────────
+
+    const T0: u64 = 1_800_000_000;
+
+    fn granted(doc: &str) -> Automation {
+        let mut a = Automation::default();
+        a.grant(doc, T0).unwrap();
+        a
+    }
+
+    #[test]
+    fn granting_and_revoking_automation_is_custodian_only() {
+        let mut r = Roles::default();
+        for m in ["grant_automation", "revoke_automation"] {
+            assert!(custodian_admits(m, &r.custodians, &m_("monero_wallet_ui_backend")), "{m}");
+            assert!(!custodian_admits(m, &r.custodians, &m_("zxmr_module")), "the module may not grant itself: {m}");
+            assert!(!custodian_admits(m, &r.custodians, &Caller::HostAnchor), "{m}");
+        }
+        r.configure(r#"{"approvers":"monero_wallet_ui_backend"}"#).unwrap();
+        assert!(!custodian_admits("grant_automation", &r.custodians, &m_("monero_wallet_ui_backend")), "an approver alone is not a custodian");
+    }
+
+    fn m_(n: &str) -> Caller { Caller::Module(n.into()) }
+
+    #[test]
+    fn an_automation_grant_admits_its_module_on_its_wallet_only() {
+        let a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#);
+        let none: Vec<String> = vec![];
+        for method in AUTOMATION_METHODS {
+            assert!(automation_admits(method, "reserve", &none, &a, &m_("zxmr_module"), T0), "{method}");
+            assert!(!automation_admits(method, "savings", &none, &a, &m_("zxmr_module"), T0), "another wallet: {method}");
+            assert!(!automation_admits(method, "reserve", &none, &a, &m_("other_module"), T0), "another module: {method}");
+            assert!(!automation_admits(method, "reserve", &none, &a, &Caller::HostAnchor, T0), "the host: {method}");
+            assert!(!automation_admits(method, "reserve", &none, &a,
+                &Caller::Derived { parent: "zxmr_module".into(), leaf: "x".into() }, T0), "derived: {method}");
+            assert!(!automation_admits(method, "", &none, &a, &m_("zxmr_module"), T0), "no wallet named: {method}");
+        }
+        assert!(!automation_admits("open_wallet", "reserve", &none, &a, &m_("zxmr_module"), T0), "a grant is not custody");
+        assert!(!automation_admits("reveal_seed", "reserve", &none, &a, &m_("zxmr_module"), T0), "nor the seed");
+        assert!(!automation_admits("tx_kye", "reserve", &none, &a, &m_("zxmr_module"), T0), "a typo fails closed");
+    }
+
+    #[test]
+    fn custodians_may_call_automation_methods_on_any_wallet() {
+        let r = Roles::default();
+        let a = Automation::default();
+        for method in AUTOMATION_METHODS {
+            assert!(automation_admits(method, "anything", &r.custodians, &a, &m_("monero_wallet_ui_backend"), T0), "{method}");
+            assert!(!automation_admits(method, "anything", &r.custodians, &a, &m_("zxmr_module"), T0), "no grant: {method}");
+        }
+    }
+
+    #[test]
+    fn a_grant_is_refused_when_malformed() {
+        let mut a = Automation::default();
+        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"everything"}"#, T0).is_err(), "unknown scope");
+        assert!(a.grant(r#"{"wallet":"../r","module":"m","scope":"duties"}"#, T0).is_err(), "bad wallet name");
+        assert!(a.grant(r#"{"wallet":"","module":"m","scope":"duties"}"#, T0).is_err());
+        assert!(a.grant(r#"{"wallet":"r","module":"","scope":"duties"}"#, T0).is_err(), "no module");
+        assert!(a.grant(r#"{"wallet":"r","module":"a b","scope":"duties"}"#, T0).is_err());
+        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"duties","expiresAt":1}"#, T0).is_err(), "already expired");
+        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"duties","extra":1}"#, T0).is_err(), "unknown keys refused");
+        assert!(a.grants().is_empty(), "nothing refused was granted");
+    }
+
+    #[test]
+    fn a_grant_expires_and_then_admits_nothing() {
+        let a = granted(&format!(r#"{{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts","expiresAt":{}}}"#, T0 + 60));
+        let none: Vec<String> = vec![];
+        assert!(automation_admits("tx_key", "reserve", &none, &a, &m_("zxmr_module"), T0 + 59));
+        assert!(!automation_admits("tx_key", "reserve", &none, &a, &m_("zxmr_module"), T0 + 60), "expired at expiresAt, before any prune");
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &a, &m_("zxmr_module"), T0 + 60));
+        let mut a = a;
+        assert_eq!(a.expire(T0 + 59).len(), 0);
+        assert_eq!(a.expire(T0 + 60).len(), 1);
+        assert!(a.grants().is_empty());
+    }
+
+    #[test]
+    fn a_module_confirms_only_its_own_payouts_and_only_with_payouts_in_scope() {
+        let duties = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#);
+        let payouts = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
+        let z = m_("zxmr_module");
+        assert!(payout_confirm_admits("zxmr_module", Some("reserve"), &payouts, &z, T0), "its own payout, payouts granted");
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &duties, &z, T0), "duties alone confirm nothing");
+        assert!(!payout_confirm_admits("other_module", Some("reserve"), &payouts, &z, T0), "another module's payout");
+        assert!(!payout_confirm_admits("zxmr_module", Some("savings"), &payouts, &z, T0), "a payout from a wallet it holds no grant on");
+        assert!(!payout_confirm_admits("zxmr_module", None, &payouts, &z, T0), "a plain send, not a payout");
+        assert!(!payout_confirm_admits("", Some("reserve"), &payouts, &z, T0));
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &payouts, &Caller::HostAnchor, T0));
+    }
+
+    #[test]
+    fn revoking_ends_automation_at_once() {
+        let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
+        a.grant(r#"{"wallet":"reserve","module":"relay_module","scope":"duties"}"#, T0).unwrap();
+        a.grant(r#"{"wallet":"savings","module":"zxmr_module","scope":"duties"}"#, T0).unwrap();
+        let none: Vec<String> = vec![];
+        let gone = a.revoke("reserve", "zxmr_module");
+        assert_eq!(gone.len(), 1);
+        assert!(!automation_admits("tx_key", "reserve", &none, &a, &m_("zxmr_module"), T0));
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &a, &m_("zxmr_module"), T0));
+        assert!(automation_admits("tx_key", "savings", &none, &a, &m_("zxmr_module"), T0), "its grant on another wallet stays");
+        assert!(automation_admits("tx_key", "reserve", &none, &a, &m_("relay_module"), T0), "another module's grant stays");
+        assert_eq!(a.revoke("reserve", "").len(), 1, "an empty module revokes every grant on the wallet");
+        assert_eq!(a.grants().len(), 1);
+        assert!(a.revoke("reserve", "").is_empty(), "revoking nothing is not an error");
+    }
+
+    #[test]
+    fn granting_again_replaces_the_grant() {
+        let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
+        a.grant(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#, T0 + 5).unwrap();
+        assert_eq!(a.grants().len(), 1);
+        assert_eq!(a.grants()[0].scope, Scope::Duties, "narrowed");
+        assert_eq!(a.grants()[0].granted_at, T0 + 5);
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &a, &m_("zxmr_module"), T0 + 5));
+    }
+
+    #[test]
+    fn automation_status_marks_every_grant_hot() {
+        let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
+        a.grant(&format!(r#"{{"wallet":"savings","module":"zxmr_module","scope":"duties","expiresAt":{}}}"#, T0 + 10), T0).unwrap();
+        let st = a.status_json(T0, "reserve");
+        let g = st["grants"].as_array().unwrap();
+        assert_eq!(g.len(), 2);
+        assert!(g.iter().all(|g| g["hot"] == true), "a wallet with a grant is hot");
+        let reserve = g.iter().find(|g| g["wallet"] == "reserve").unwrap();
+        assert_eq!(reserve["module"], "zxmr_module");
+        assert_eq!(reserve["scope"], "duties+payouts");
+        assert_eq!(reserve["grantedAt"], T0);
+        assert_eq!(reserve["expiresAt"], Value::Null);
+        assert_eq!(reserve["open"], true);
+        let savings = g.iter().find(|g| g["wallet"] == "savings").unwrap();
+        assert_eq!(savings["open"], false);
+        assert_eq!(savings["expiresAt"], T0 + 10);
+        assert_eq!(a.status_json(T0 + 10, "")["grants"].as_array().unwrap().len(), 1, "an expired grant is not listed");
+    }
+
+    #[test]
+    fn saved_grants_round_trip_and_a_torn_file_is_refused() {
+        let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts","expiresAt":1900000000}"#);
+        a.grant(r#"{"wallet":"savings","module":"zxmr_module","scope":"duties"}"#, T0).unwrap();
+        let text = a.to_saved();
+        assert!(!text.contains("password"), "a grant holds no secret");
+        assert_eq!(Automation::from_saved(&text).unwrap(), a);
+        assert!(Automation::from_saved("{").is_err());
+        assert!(Automation::from_saved(r#"{"grants":[{"wallet":"r","module":"m","scope":"all","grantedAt":1}]}"#).is_err(), "unknown scope");
+        assert!(Automation::from_saved(r#"{"grants":[],"approvers":[]}"#).is_err(), "unknown keys refused");
+    }
+
+    #[test]
+    fn a_grant_does_not_touch_the_roles() {
+        // configure stays total over the two roles, and a grant is not one of them: the module
+        // holding automation is neither custodian nor approver.
+        let r = Roles::default();
+        let a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
+        assert!(!custodian_admits("open_wallet", &r.custodians, &m_("zxmr_module")));
+        assert!(!approver_admits("confirm_send", &r.approvers, &m_("zxmr_module")));
+        assert!(!session_admits("close_wallet", &r, &m_("zxmr_module")));
+        assert_eq!(a.held_by(&m_("zxmr_module"), T0).len(), 1);
+        assert!(a.held_by(&Caller::HostAnchor, T0).is_empty());
     }
 }
