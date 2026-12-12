@@ -12,7 +12,7 @@
     # marclawclaw's fork, branch automation: the password-free calls (revealTxKeyUnlocked, ...)
     # the automation path serves; see docs/automation.md.
     monero_wallet_core_module = {
-      url = "github:marclawclaw/logos-monero-wallet-core-module/0e0664f8f66a11a24cd54e68cdd20b48f157e73f";
+      url = "github:marclawclaw/logos-monero-wallet-core-module/067d580f6f5d756e444e24e54f54fb9b65d26538";
       inputs.logos-module-builder.follows = "logos-module-builder";
       inputs.monero_node_module.follows = "monero_node_module";
     };
