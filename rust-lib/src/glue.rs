@@ -11,12 +11,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use logos_rust_sdk::LogosError;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use crate::gate;
-use crate::model::{can_change_network, effective_network, forget_refusal, format_xmr, is_network, normalize_history, parse_xmr, Registry, SendState, Sends, WalletMeta, NETWORKS};
+use crate::model::{can_change_network, effective_network, forget_refusal, format_xmr, is_network, normalize_history, parse_xmr, payout_refusal, Payout, Registry, SendState, Sends, WalletMeta, NETWORKS};
 
 pub trait MoneroWalletBackendModule: Send + Sync + 'static {
     /// Name who holds the two roles: `{ approvers?, custodians? }` → `{ ok, approvers, custodians }`.
@@ -28,8 +28,9 @@ pub trait MoneroWalletBackendModule: Send + Sync + 'static {
     /// UNGATED, deliberately and for now — the same standing gap keystore_module documents: any
     /// caller can name itself custodian. Protecting it is deferred, not refuted.
     fn configure(&self, config_json: String) -> String;
-    /// `{ ok, kind, identity, approvers, custodians }` — who this call authenticated as, and who
-    /// holds the roles. A headless relay uses it to say exactly which `configure` would admit it.
+    /// `{ ok, kind, identity, approvers, custodians, automation: [grant] }` — who this call
+    /// authenticated as, who holds the roles, and the caller's own live automation grants. A
+    /// headless relay uses it to say exactly which `configure` (or grant) would admit it.
     fn caller_identity(&self) -> String;
 
     /// `{ ok, networks: [...], active }`.
@@ -113,11 +114,52 @@ pub trait MoneroWalletBackendModule: Send + Sync + 'static {
     /// `{ ok, sends: [{ requestId, requester, state }] }` — every request not yet acked away; what a headless
     /// approver polls to find previews awaiting a decision.
     fn list_sends(&self) -> String;
-    /// APPROVER. Broadcast a previewed transaction. This governs BROADCAST — the engine already
-    /// signed when it built the preview.
+    /// APPROVER, or the requester of a payout holding `duties+payouts` on its wallet. Broadcast a
+    /// previewed transaction. This governs BROADCAST — the engine already signed when it built
+    /// the preview.
     fn confirm_send(&self, request_id: String) -> String;
     /// The send's requester, or an approver. Anyone else is refused as not authorized.
     fn cancel_send(&self, request_id: String) -> String;
+
+    // ── Automation: a module doing an operator's duties on one wallet (docs/automation.md) ──
+    //
+    // TESTNET. A wallet with a grant is HOT: while its custodian has it open, the granted module
+    // reads its secrets and signs with its keys without a password, and with payouts it spends.
+
+    /// CUSTODIAN. `grant_json`: `{ wallet, module, scope: "duties" | "duties+payouts", expiresAt? }`
+    /// (Unix seconds) → `{ ok, grant: { wallet, module, scope, grantedAt, expiresAt } }`. The
+    /// wallet must exist; granting the same module on the same wallet again replaces its grant.
+    /// Saved in `automation.json`; `configure` does not touch it. Emits automation_changed.
+    fn grant_automation(&self, grant_json: String) -> String;
+    /// CUSTODIAN. Revoke `module`'s grant on `wallet`, or every grant on it when `module` is
+    /// empty, and cancel the payouts they had prepared and not yet broadcast.
+    /// `{ ok, revoked: [grant], cancelled: [requestId], warning? }`. Emits automation_changed.
+    fn revoke_automation(&self, wallet: String, module: String) -> String;
+    /// `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }] }` — every
+    /// live grant; `open` when its wallet is the one open now, which is when the grant can act.
+    fn automation_status(&self) -> String;
+
+    /// AUTOMATION on `wallet` (or a custodian), while `wallet` is open. `{ ok, txid, txKey }`:
+    /// the engine's revealTxKey, without the password.
+    fn tx_key(&self, wallet: String, txid: String) -> String;
+    /// AUTOMATION. `{ ok, outputs: [{ index, txid, outputIndex, pubKey, keyImage, amount, account,
+    /// subaddrIndex, spent, frozen, unlocked, blockHeight, globalIndex }] }`: receivedOutputs.
+    fn received_outputs(&self, wallet: String) -> String;
+    /// AUTOMATION. `{ ok, offset, signedKeyImages: [{ keyImage, signature }] }`: every output's,
+    /// exportSignedKeyImages(all), without the password.
+    fn signed_key_images(&self, wallet: String) -> String;
+    /// AUTOMATION. `{ ok, address, signature }`: a `SigV2…` signature of `message` with the spend
+    /// key of `address` (empty: the primary address), signMessage without the password.
+    fn sign_message(&self, wallet: String, address: String, message: String) -> String;
+    /// AUTOMATION. `{ ok, viewKey, address }`: revealViewKey, without the password.
+    fn view_secret(&self, wallet: String) -> String;
+    /// AUTOMATION. Build a payout from `wallet` for review: `send_json` is `{ address, amount |
+    /// amountXmr, priority?, accountIndex? }` → `{ ok, requestId }`, as prepare_send. A payout is
+    /// exactly ONE transaction paying exactly `amount` to `address`, change back to the same
+    /// wallet; a build that is not (wallet2 split it) fails the send and is disposed. The send
+    /// records `requester`, `payout: true` and `wallet`. With `duties+payouts` the requester may
+    /// confirm_send it itself; otherwise an approver does.
+    fn prepare_payout(&self, wallet: String, send_json: String) -> String;
 
     fn format_xmr(&self, atomic: String) -> String;
     fn parse_xmr(&self, xmr: String) -> String;
@@ -134,6 +176,8 @@ pub trait MoneroWalletBackendModuleEvents {
     fn balance_changed(&self, payload: String);
     fn send_status_changed(&self, request_id: String, state: String);
     fn job_finished(&self, job_id: String, state: String);
+    /// A grant was made, revoked or expired: `{ grants: [...] }`, automation_status()'s shape.
+    fn automation_changed(&self, payload: String);
 }
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/generated/provider_gen.rs"));
@@ -162,6 +206,9 @@ struct Inner {
     last_sync: Value,
     last_balance: (String, String),
     node_ready: bool,
+    /// Automation grants, and where they are saved (`automation.json`).
+    automation: gate::Automation,
+    automation_path: Option<std::path::PathBuf>,
 }
 
 struct MoneroWalletBackendModuleImpl {
@@ -178,6 +225,7 @@ impl Default for MoneroWalletBackendModuleImpl {
                 jobs: HashMap::new(), next_job: 1, sends: Sends::default(),
                 last_state: String::new(), last_sync: Value::Null, last_balance: (String::new(), String::new()),
                 node_ready: false,
+                automation: gate::Automation::default(), automation_path: None,
             })),
             reactor: Mutex::new(None),
             roles: Mutex::new(gate::Roles::default()),
@@ -202,6 +250,23 @@ fn err(e: impl std::fmt::Display) -> String { json!({ "ok": false, "error": e.to
 
 fn core_json(r: Result<Value, LogosError>) -> Result<Value, String> {
     r.map_err(|e| format!("wallet core: {e:?}"))
+}
+
+/// An engine reply as this module's `{ ok, ... }` / `{ ok: false, error }`.
+fn core_reply(r: Result<Value, LogosError>) -> String {
+    match core_json(r).and_then(unwrap_result) { Ok(v) => ok(v), Err(e) => err(e) }
+}
+
+/// Unix seconds: grant times.
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The wallet the engine has open and synced or syncing, or "" — the only one automation acts on.
+fn open_wallet_name() -> String {
+    let Ok(st) = modules().monero_wallet_core_module.status().map(obj) else { return String::new() };
+    if !matches!(st.get("state").and_then(Value::as_str), Some("ready" | "syncing")) { return String::new(); }
+    st.get("wallet").and_then(Value::as_str).unwrap_or("").to_string()
 }
 
 /// The generated client types LIDL maps; the rest of this file reads them as JSON.
@@ -243,6 +308,52 @@ impl MoneroWalletBackendModuleImpl {
         gate::session_admits(method, &self.roles.lock().unwrap(), &caller())
     }
     fn may_request(&self) -> bool { gate::requester_admits(&caller()) }
+    /// An automation call on `wallet`: its grant holder, or a custodian.
+    fn may_automate(&self, method: &str, wallet: &str) -> bool {
+        let custodians = self.roles.lock().unwrap().custodians.clone();
+        let g = self.inner.lock().unwrap();
+        gate::automation_admits(method, wallet, &custodians, &g.automation, &caller(), now_secs())
+    }
+
+    fn save_automation(g: &Inner) -> Result<(), String> {
+        let Some(p) = g.automation_path.as_ref() else { return Ok(()) };
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, g.automation.to_saved()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, p).map_err(|e| e.to_string())
+    }
+
+    /// automation_changed's payload: automation_status() without `ok`.
+    fn automation_payload(inner: &Arc<Mutex<Inner>>) -> String {
+        let open = open_wallet_name();
+        inner.lock().unwrap().automation.status_json(now_secs(), &open).to_string()
+    }
+
+    /// Cancel the payouts `module` (every module, when empty) prepared from `wallet` and has not
+    /// broadcast, and dispose their transactions: a revoked or expired grant stops at once.
+    fn cancel_payouts(inner: &Arc<Mutex<Inner>>, wallet: &str, module: &str) -> Vec<String> {
+        let cancelled = inner.lock().unwrap().sends.cancel_payouts(wallet, module);
+        for (rid, handle) in &cancelled {
+            emit_send_status_changed(rid, "cancelled");
+            if let Some(h) = handle {
+                let _ = modules().monero_wallet_core_module.start_job("dispose_transaction", &map_of(json!({ "txHandle": h })));
+            }
+        }
+        cancelled.into_iter().map(|(rid, _)| rid).collect()
+    }
+
+    /// Start the build of send `rid`. If the engine refuses it, the send fails rather than stays
+    /// preparing, which would hold the one send slot.
+    fn start_build(&self, rid: &str, params: Value) -> String {
+        let r = self.start_core_job("create_transaction", params, rid, None);
+        let started: Value = serde_json::from_str(&r).unwrap_or(Value::Null);
+        if !started.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(s) = g.sends.get_mut(rid) { s.state = SendState::Failed(started.get("error").and_then(Value::as_str).unwrap_or("engine refused").into()); }
+            return r;
+        }
+        emit_send_status_changed(rid, "preparing");
+        ok(json!({ "requestId": rid }))
+    }
 
     fn start_core_job(&self, kind: &str, params: Value, wallet: &str, meta: Option<WalletMeta>) -> String {
         let core = modules().monero_wallet_core_module;
@@ -380,6 +491,8 @@ impl MoneroWalletBackendModuleImpl {
                     None => continue,
                 };
                 let final_state;
+                // A built payout that is not the payout asked for: disposed once the lock is dropped.
+                let mut dispose: Option<String> = None;
                 match outcome {
                     Ok(res) => {
                         final_state = "done";
@@ -410,10 +523,17 @@ impl MoneroWalletBackendModuleImpl {
                                         "txCount": res.get("txCount").cloned().unwrap_or(json!(1)),
                                         "txids": res.get("txids").cloned().unwrap_or(json!("")),
                                     }));
+                                    // A payout is exactly one transaction for exactly its amount:
+                                    // anything else is refused and its transaction disposed.
+                                    let refusal = s.payout.as_ref().and_then(|p| payout_refusal(p, &res));
+                                    if let Some(why) = refusal {
+                                        dispose = s.tx_handle.take();
+                                        if s.state == SendState::Preparing { s.state = SendState::Failed(why); }
+                                    }
                                     // Only advance a send that is still waiting for this build.
                                     // A user who cancelled while it was preparing must not have
                                     // it silently reappear as spendable.
-                                    if s.state == SendState::Preparing {
+                                    else if s.state == SendState::Preparing {
                                         s.state = SendState::Previewed;
                                         s.prepared_at = Some(Instant::now());
                                     }
@@ -449,6 +569,9 @@ impl MoneroWalletBackendModuleImpl {
                     }
                 }
                 drop(g);
+                if let Some(h) = dispose {
+                    let _ = core.start_job("dispose_transaction", &map_of(json!({ "txHandle": h })));
+                }
                 emit_job_finished(&jid, final_state);
             } else if !state.is_empty() {
                 let mut g = inner.lock().unwrap();
@@ -482,6 +605,24 @@ impl MoneroWalletBackendModuleImpl {
             }
             let expired = { let mut g = inner.lock().unwrap(); g.sends.expire(Instant::now()) };
             for r in expired { emit_send_status_changed(&r, "failed"); }
+
+            // Grants past expiresAt: they admit nothing already; drop them, say so, and stop the
+            // payouts they had in flight.
+            let lapsed = {
+                let mut g = inner.lock().unwrap();
+                let lapsed = g.automation.expire(now_secs());
+                if !lapsed.is_empty() {
+                    let _ = Self::save_automation(&g).map_err(|e| eprintln!("monero_wallet_backend: automation.json persist failed: {e}"));
+                }
+                lapsed
+            };
+            if !lapsed.is_empty() {
+                for l in &lapsed {
+                    eprintln!("monero_wallet_backend: automation of {} by {} expired", l.wallet, l.module);
+                    Self::cancel_payouts(inner, &l.wallet, &l.module);
+                }
+                emit_automation_changed(&Self::automation_payload(inner));
+            }
         }
     }
 }
@@ -512,6 +653,25 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
                 Err(e) => { eprintln!("monero_wallet_backend: roles.json unreadable ({e}); both roles emptied"); let _ = r.configure("{}"); }
             }
         }
+        // Grants from `automation.json`: absent → none; readable → those; unreadable → none, the
+        // fail-closed direction here (no module acts without a password).
+        {
+            let ap = base.join("automation.json");
+            let mut g = self.inner.lock().unwrap();
+            if ap.exists() {
+                match std::fs::read_to_string(&ap).map_err(|e| e.to_string()).and_then(|t| gate::Automation::from_saved(&t)) {
+                    Ok(a) => {
+                        for gr in a.grants() {
+                            eprintln!("monero_wallet_backend: automation of {} by {} ({}): HOT while it is open",
+                                      gr.wallet, gr.module, gr.scope.name());
+                        }
+                        g.automation = a;
+                    }
+                    Err(e) => eprintln!("monero_wallet_backend: automation.json unreadable ({e}); no automation granted"),
+                }
+            }
+            g.automation_path = Some(ap);
+        }
         let inner = Arc::clone(&self.inner);
         let handle = std::thread::spawn(move || {
             let mut n: u64 = 0;
@@ -533,6 +693,10 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
     }
 
     fn caller_identity(&self) -> String {
+        let held: Vec<Value> = {
+            let g = self.inner.lock().unwrap();
+            g.automation.held_by(&caller(), now_secs()).into_iter().map(gate::Grant::to_json).collect()
+        };
         let (kind, name) = match caller() {
             gate::Caller::Unknown => ("unknown", String::new()),
             gate::Caller::HostAnchor => ("host", String::new()),
@@ -541,7 +705,8 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             gate::Caller::Operator(n) => ("operator", n),
         };
         let r = self.roles.lock().unwrap();
-        json!({ "ok": true, "kind": kind, "identity": name, "approvers": r.approvers, "custodians": r.custodians }).to_string()
+        json!({ "ok": true, "kind": kind, "identity": name, "approvers": r.approvers, "custodians": r.custodians,
+                "automation": held }).to_string()
     }
 
     fn list_sends(&self) -> String {
@@ -657,8 +822,14 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             Err(e) if e.starts_with("no such wallet") && g.registry.get(&name).is_some() => Ok(json!({ "name": name, "removed": [] })),
             Err(e) => Err(e),
         };
+        // A forgotten wallet's grants go with it: a wallet restored later under the name is another.
+        let mut grants_gone = false;
         if outcome.is_ok() {
             let _ = g.registry.remove(&name).map_err(|e| eprintln!("monero_wallet_backend: registry persist failed: {e}"));
+            if !g.automation.revoke(&name, "").is_empty() {
+                grants_gone = true;
+                let _ = Self::save_automation(&g).map_err(|e| eprintln!("monero_wallet_backend: automation.json persist failed: {e}"));
+            }
         }
         let jid = format!("b{}", g.next_job); g.next_job += 1;
         let (state, result, error) = match outcome {
@@ -670,6 +841,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             result, error, wallet: name, meta: None, misses: 0,
         });
         drop(g);
+        if grants_gone { emit_automation_changed(&Self::automation_payload(&self.inner)); }
         emit_job_finished(&jid, state);
         ok(json!({ "jobId": jid }))
     }
@@ -881,15 +1053,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
         let params = json!({ "address": address, "amount": amount,
                              "priority": p.get("priority").cloned().unwrap_or(json!(0)),
                              "accountIndex": p.get("accountIndex").cloned().unwrap_or(json!(0)) });
-        let r = self.start_core_job("create_transaction", params, &rid, None);
-        let started: Value = serde_json::from_str(&r).unwrap_or(Value::Null);
-        if !started.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            let mut g = self.inner.lock().unwrap();
-            if let Some(s) = g.sends.get_mut(&rid) { s.state = SendState::Failed(started.get("error").and_then(Value::as_str).unwrap_or("engine refused").into()); }
-            return r;
-        }
-        emit_send_status_changed(&rid, "preparing");
-        ok(json!({ "requestId": rid }))
+        self.start_build(&rid, params)
     }
 
     fn send_status(&self, request_id: String) -> String {
@@ -897,7 +1061,15 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
     }
 
     fn confirm_send(&self, request_id: String) -> String {
-        if !self.may_approve("confirm_send") { return not_authorized(); }
+        // An approver confirms any send; a module confirms only a payout it prepared itself, on a
+        // wallet where it holds duties+payouts. An unknown id is refused alike: ids are guessable.
+        if !self.may_approve("confirm_send") {
+            let who = caller();
+            let g = self.inner.lock().unwrap();
+            let own_payout = g.sends.get(&request_id).is_some_and(|s| gate::payout_confirm_admits(
+                &s.requester, s.payout.as_ref().map(|p| p.wallet.as_str()), &g.automation, &who, now_secs()));
+            if !own_payout { return not_authorized(); }
+        }
         let handle = {
             let mut g = self.inner.lock().unwrap();
             let Some(s) = g.sends.get_mut(&request_id) else { return err("unknown requestId") };
@@ -945,6 +1117,124 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             let _ = modules().monero_wallet_core_module.start_job("dispose_transaction", &map_of(json!({ "txHandle": h })));
         }
         ok(json!({ "requestId": request_id }))
+    }
+
+    fn grant_automation(&self, grant_json: String) -> String {
+        if !self.may_custody("grant_automation") { return not_authorized(); }
+        // The wallet must exist; the grant itself is checked (and refused) by the gate.
+        let wallet = serde_json::from_str::<Value>(&grant_json).ok()
+            .and_then(|v| v.get("wallet").and_then(Value::as_str).map(|w| w.trim().to_string()))
+            .unwrap_or_default();
+        if !crate::model::bad_wallet_name(&wallet) {
+            match modules().monero_wallet_core_module.wallet_exists(&wallet) {
+                Ok(true) => {}
+                Ok(false) => return err(format!("no such wallet: {wallet}")),
+                Err(e) => return err(format!("wallet core: {e:?}")),
+            }
+        }
+        let grant = {
+            let mut g = self.inner.lock().unwrap();
+            let before = g.automation.clone();
+            let grant = match g.automation.grant(&grant_json, now_secs()) { Ok(x) => x, Err(e) => return err(e) };
+            // Saved or not granted: a grant that silently vanished on restart would be a surprise
+            // in the safe direction, but a Revoke the app showed and the file kept would not.
+            if let Err(e) = Self::save_automation(&g) {
+                g.automation = before;
+                return err(format!("automation.json could not be written: {e}"));
+            }
+            grant
+        };
+        eprintln!("monero_wallet_backend: automation of {} granted to {} ({}): HOT while it is open",
+                  grant.wallet, grant.module, grant.scope.name());
+        emit_automation_changed(&Self::automation_payload(&self.inner));
+        ok(json!({ "grant": grant.to_json() }))
+    }
+
+    fn revoke_automation(&self, wallet: String, module: String) -> String {
+        if !self.may_custody("revoke_automation") { return not_authorized(); }
+        let module = module.trim().to_string();
+        let (gone, saved) = {
+            let mut g = self.inner.lock().unwrap();
+            let gone = g.automation.revoke(&wallet, &module);
+            let saved = if gone.is_empty() { Ok(()) } else { Self::save_automation(&g) };
+            (gone, saved)
+        };
+        let cancelled = Self::cancel_payouts(&self.inner, &wallet, &module);
+        if !gone.is_empty() {
+            for gr in &gone { eprintln!("monero_wallet_backend: automation of {} by {} revoked", gr.wallet, gr.module); }
+            emit_automation_changed(&Self::automation_payload(&self.inner));
+        }
+        let mut reply = json!({ "revoked": gone.iter().map(gate::Grant::to_json).collect::<Vec<_>>(), "cancelled": cancelled });
+        if let Err(e) = saved {
+            reply["warning"] = json!(format!(
+                "revoked until restart, but automation.json could not be written ({e}): revoke again after a restart"));
+        }
+        ok(reply)
+    }
+
+    fn automation_status(&self) -> String {
+        let open = open_wallet_name();
+        let g = self.inner.lock().unwrap();
+        ok(g.automation.status_json(now_secs(), &open))
+    }
+
+    fn tx_key(&self, wallet: String, txid: String) -> String {
+        if !self.may_automate("tx_key", &wallet) { return not_authorized(); }
+        core_reply(modules().monero_wallet_core_module.reveal_tx_key_unlocked(&wallet, &txid))
+    }
+
+    fn received_outputs(&self, wallet: String) -> String {
+        if !self.may_automate("received_outputs", &wallet) { return not_authorized(); }
+        match core_json(modules().monero_wallet_core_module.received_outputs_unlocked(&wallet)).and_then(unwrap_result) {
+            Ok(v) => ok(json!({ "outputs": v })),
+            Err(e) => err(e),
+        }
+    }
+
+    fn signed_key_images(&self, wallet: String) -> String {
+        if !self.may_automate("signed_key_images", &wallet) { return not_authorized(); }
+        core_reply(modules().monero_wallet_core_module.export_signed_key_images_unlocked(&wallet, true))
+    }
+
+    fn sign_message(&self, wallet: String, address: String, message: String) -> String {
+        if !self.may_automate("sign_message", &wallet) { return not_authorized(); }
+        core_reply(modules().monero_wallet_core_module.sign_message_unlocked(&wallet, &message, &address))
+    }
+
+    fn view_secret(&self, wallet: String) -> String {
+        if !self.may_automate("view_secret", &wallet) { return not_authorized(); }
+        core_reply(modules().monero_wallet_core_module.reveal_view_key_unlocked(&wallet))
+    }
+
+    fn prepare_payout(&self, wallet: String, send_json: String) -> String {
+        if !self.may_automate("prepare_payout", &wallet) { return not_authorized(); }
+        let st = modules().monero_wallet_core_module.status().map(obj).unwrap_or(Value::Null);
+        if st.get("waitingForTor").and_then(Value::as_bool) == Some(true) {
+            return json!({ "ok": false, "code": "waiting_for_tor",
+                           "error": "You can send once the wallet has caught up and moved to Tor." }).to_string();
+        }
+        if open_wallet_name() != wallet { return err(format!("wallet {wallet} is not open")); }
+        let p: Value = match serde_json::from_str(&send_json) { Ok(v) => v, Err(e) => return err(e) };
+        // Canonical atomic units: the built transaction's amount is compared with this string.
+        let amount = match (p.get("amountXmr").and_then(Value::as_str), p.get("amount").and_then(Value::as_str)) {
+            (Some(x), _) => match parse_xmr(x) { Some(a) => a, None => return err("amountXmr is not a valid XMR amount (max 12 decimals)") },
+            (None, Some(a)) => match a.parse::<u64>() { Ok(n) => n.to_string(), Err(_) => return err("amount is not a decimal string of atomic units") },
+            _ => return err("amountXmr or amount is required"),
+        };
+        if amount == "0" { return err("a payout pays something"); }
+        let address = p.get("address").and_then(Value::as_str).unwrap_or("").to_string();
+        if address.is_empty() { return err("address is required"); }
+        if !self.address_valid(address.clone()) { return err("invalid address for the active network"); }
+        // may_automate admitted only a plainly-named module, so there is always a name to record.
+        let requester = caller().named().unwrap_or_default().to_string();
+        let priority = p.get("priority").cloned().unwrap_or(json!(0));
+        let account = p.get("accountIndex").cloned().unwrap_or(json!(0));
+        let request = json!({ "address": address, "amount": amount, "priority": priority, "accountIndex": account });
+        let payout = Payout { wallet: wallet.clone(), address: address.clone(), amount: amount.clone() };
+        let rid = match self.inner.lock().unwrap().sends.begin_payout(request, &requester, payout) { Ok(r) => r, Err(e) => return err(e) };
+        // `wallet` binds the build to the wallet the payout is for: the engine refuses another.
+        self.start_build(&rid, json!({ "address": address, "amount": amount, "priority": priority,
+                                       "accountIndex": account, "wallet": wallet }))
     }
 
     fn format_xmr(&self, atomic: String) -> String { format_xmr(&atomic).unwrap_or_default() }

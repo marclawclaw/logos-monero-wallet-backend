@@ -10,7 +10,7 @@
   "author": "Logos Core Team",
   "main": "monero_wallet_backend_plugin",
   "dependencies": [
-    { "name": "monero_wallet_core_module", "version": "~0.2.1" },
+    { "name": "monero_wallet_core_module", "version": "~0.0.2" },
     { "name": "monero_node_module", "version": "~0.2.0" }
   ],
   "include": [],

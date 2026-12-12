@@ -541,16 +541,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1793399121,
-        "narHash": "sha256-nEajzuaZt+wZWa4m6LNLuaJtnw+GQKodaACNA6QISLg=",
-        "owner": "logos-co",
+        "lastModified": 1797037081,
+        "narHash": "sha256-KO+t65A0cWGUb8MiQQ9IWTG+U81BIkiI2TY1Gukhdkw=",
+        "owner": "marclawclaw",
         "repo": "logos-monero-nix",
-        "rev": "f8aa90321fdd13170c9ab8c493e90839d14c34b4",
+        "rev": "e9d0b1f62507dadd1e284f11fdb2380255336d47",
         "type": "github"
       },
       "original": {
-        "owner": "logos-co",
+        "owner": "marclawclaw",
         "repo": "logos-monero-nix",
+        "rev": "e9d0b1f62507dadd1e284f11fdb2380255336d47",
         "type": "github"
       }
     },
@@ -1468,16 +1469,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796069888,
-        "narHash": "sha256-O67m7me8z3aMZCJPByp42SioePzuh+Jx0pXG7dU9ybo=",
-        "owner": "logos-co",
+        "lastModified": 1797062950,
+        "narHash": "sha256-6n6dLPEaY1PXgBC9wCOdIgTIcly0e+COwu+pkLuNdBs=",
+        "owner": "marclawclaw",
         "repo": "logos-monero-wallet-core-module",
-        "rev": "b23632c79c40070df4516ca94f1c28e4f12b4d98",
+        "rev": "0e0664f8f66a11a24cd54e68cdd20b48f157e73f",
         "type": "github"
       },
       "original": {
-        "owner": "logos-co",
+        "owner": "marclawclaw",
         "repo": "logos-monero-wallet-core-module",
+        "rev": "0e0664f8f66a11a24cd54e68cdd20b48f157e73f",
         "type": "github"
       }
     },

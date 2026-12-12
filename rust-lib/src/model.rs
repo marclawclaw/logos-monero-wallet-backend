@@ -142,12 +142,17 @@ impl Registry {
 /// Job kinds that create, open or close a wallet file. `wallet` on such a tracked job is its name.
 pub const LIFECYCLE_KINDS: &[&str] = &["open_wallet", "create_wallet", "restore_from_seed", "restore_from_keys", "close_wallet"];
 
+/// A name that is not a plain wallet file name.
+pub fn bad_wallet_name(name: &str) -> bool {
+    name.is_empty() || name.contains('/') || name.contains('\\') || name.contains(':') || name.contains("..")
+}
+
 /// Why `name` may not be forgotten now, or `None` when it may. `status` is the engine's status
 /// (Null when the engine did not answer, which refuses: fail closed); `in_flight` is the
 /// `(kind, wallet)` of every queued or running tracked job. The engine checks again, atomically,
 /// when it deletes; this answers the common cases with a reason before anything is attempted.
 pub fn forget_refusal(name: &str, status: &Value, in_flight: &[(String, String)]) -> Option<String> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains(':') || name.contains("..") {
+    if bad_wallet_name(name) {
         return Some("bad wallet name".into());
     }
     let state = status.get("state").and_then(Value::as_str).unwrap_or("");
@@ -249,6 +254,40 @@ pub struct SendRequest {
     pub txids: Option<String>,
     pub core_job: Option<(String, String)>,
     pub prepared_at: Option<Instant>,
+    /// Set for a payout (`prepare_payout`): the wallet it is bound to and what it must pay. Only
+    /// a payout may be confirmed by an automation grant, and only by its requester.
+    pub payout: Option<Payout>,
+}
+
+/// What a payout must be: exactly one transaction from `wallet`, paying exactly `amount` (atomic
+/// units, decimal string) to `address`. Change goes back to the same wallet by construction:
+/// wallet2 sends it to the spending account's primary address, and the engine takes no change
+/// address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Payout {
+    pub wallet: String,
+    pub address: String,
+    pub amount: String,
+}
+
+/// Why a built transaction is not the payout that was asked for, or `None` when it is. `built` is
+/// the engine's create_transaction result: `{ txCount, amount, destination, txids, ... }`. wallet2
+/// SPLITS a transfer into several transactions when one would be too large (many small inputs),
+/// so the count is checked, not assumed. A missing field refuses: fail closed.
+pub fn payout_refusal(p: &Payout, built: &Value) -> Option<String> {
+    match built.get("txCount").and_then(Value::as_u64) {
+        Some(1) => {}
+        Some(n) => return Some(format!(
+            "this payout would take {n} transactions; a payout is exactly one. Consolidate the wallet's outputs and try again")),
+        None => return Some("the engine did not say how many transactions it built".into()),
+    }
+    let amount = built.get("amount").and_then(Value::as_str).unwrap_or("");
+    if amount != p.amount { return Some(format!("the engine built a payout of {amount}, not {}", p.amount)); }
+    let destination = built.get("destination").and_then(Value::as_str).unwrap_or("");
+    if destination != p.address { return Some("the engine built a payout to another address".into()); }
+    let txids = built.get("txids").and_then(Value::as_str).unwrap_or("");
+    if txids.contains(',') { return Some("the engine built more than one transaction".into()); }
+    None
 }
 
 pub const PREVIEW_TTL: Duration = Duration::from_secs(120);
@@ -270,8 +309,16 @@ impl Sends {
         let id = format!("s{}", self.next); self.next += 1;
         self.reqs.insert(id.clone(), SendRequest {
             request_id: id.clone(), requester: requester.to_string(), state: SendState::Preparing, request, preview: None,
-            tx_handle: None, txids: None, core_job: None, prepared_at: None,
+            tx_handle: None, txids: None, core_job: None, prepared_at: None, payout: None,
         });
+        Ok(id)
+    }
+
+    /// [`Sends::begin`] for a payout bound to `payout.wallet`. The same one-in-flight rule.
+    pub fn begin_payout(&mut self, request: Value, requester: &str, payout: Payout) -> Result<String, String> {
+        if payout.wallet.is_empty() { return Err("a payout names its wallet".into()); }
+        let id = self.begin(request, requester)?;
+        if let Some(r) = self.reqs.get_mut(&id) { r.payout = Some(payout); }
         Ok(id)
     }
 
@@ -295,8 +342,25 @@ impl Sends {
         expired
     }
 
+    /// Cancel the payouts from `wallet` that `module` requested (any module's, when empty) and
+    /// that have not reached broadcast: a revoked or expired grant stops at once. A payout
+    /// committing is left alone — it may already be on the network. Returns each cancelled
+    /// request with the transaction handle to dispose.
+    pub fn cancel_payouts(&mut self, wallet: &str, module: &str) -> Vec<(String, Option<String>)> {
+        let mut out = Vec::new();
+        for r in self.reqs.values_mut() {
+            let Some(p) = r.payout.as_ref() else { continue };
+            if p.wallet != wallet || (!module.is_empty() && r.requester != module) { continue; }
+            if !matches!(r.state, SendState::Preparing | SendState::Previewed) { continue; }
+            r.state = SendState::Cancelled;
+            out.push((r.request_id.clone(), r.tx_handle.take()));
+        }
+        out
+    }
+
     pub fn all_json(&self) -> Value {
-        self.reqs.values().map(|r| json!({ "requestId": r.request_id, "requester": r.requester, "state": r.state.name() })).collect()
+        self.reqs.values().map(|r| json!({ "requestId": r.request_id, "requester": r.requester, "state": r.state.name(),
+                                           "payout": r.payout.is_some(), "wallet": r.payout.as_ref().map(|p| p.wallet.clone()) })).collect()
     }
 
     pub fn status_json(&self, id: &str) -> Value {
@@ -304,6 +368,7 @@ impl Sends {
             None => json!({ "ok": false, "error": "unknown requestId" }),
             Some(r) => json!({
                 "ok": true, "requestId": r.request_id, "requester": r.requester, "state": r.state.name(),
+                "payout": r.payout.is_some(), "wallet": r.payout.as_ref().map(|p| p.wallet.clone()),
                 "preview": r.preview, "txids": r.txids,
                 "error": match &r.state {
                     SendState::Failed(e) | SendState::Unknown(e) => Some(e.clone()),
@@ -500,6 +565,66 @@ mod tests {
         for bad in ["", "../w", "a/b", "a\\b", "C:w"] {
             assert_eq!(forget_refusal(bad, &idle, &none).as_deref(), Some("bad wallet name"), "{bad:?}");
         }
+    }
+
+    fn payout() -> Payout { Payout { wallet: "reserve".into(), address: "5B".into(), amount: "1000".into() } }
+
+    #[test]
+    fn a_payout_is_exactly_one_transaction_for_the_exact_amount() {
+        let p = payout();
+        let one = json!({ "txCount": 1, "amount": "1000", "fee": "30", "destination": "5B", "txids": "aa" });
+        assert_eq!(payout_refusal(&p, &one), None);
+        let split = json!({ "txCount": 2, "amount": "1000", "destination": "5B", "txids": "aa,bb" });
+        assert!(payout_refusal(&p, &split).unwrap().contains("2 transactions"), "wallet2 split it: refused");
+        let mut v = one.clone(); v["amount"] = json!("999");
+        assert!(payout_refusal(&p, &v).is_some(), "not the exact amount");
+        let mut v = one.clone(); v["destination"] = json!("5C");
+        assert!(payout_refusal(&p, &v).is_some(), "not the address asked for");
+        let mut v = one.clone(); v["txids"] = json!("aa,bb");
+        assert!(payout_refusal(&p, &v).is_some(), "two txids is two transactions whatever txCount says");
+        let mut v = one.clone(); v.as_object_mut().unwrap().remove("txCount");
+        assert!(payout_refusal(&p, &v).is_some(), "an unstated count refuses: fail closed");
+        assert!(payout_refusal(&p, &json!({})).is_some());
+    }
+
+    #[test]
+    fn a_payout_records_its_wallet_and_requester() {
+        let mut s = Sends::default();
+        let rid = s.begin_payout(json!({}), "zxmr_module", payout()).unwrap();
+        let r = s.get(&rid).unwrap();
+        assert_eq!(r.requester, "zxmr_module");
+        assert_eq!(r.payout.as_ref().unwrap().wallet, "reserve");
+        assert_eq!(s.status_json(&rid)["payout"], true);
+        assert_eq!(s.status_json(&rid)["wallet"], "reserve");
+        assert_eq!(s.all_json()[0]["wallet"], "reserve");
+        assert!(s.begin(json!({}), "monero_wallet_ui_backend").is_err(), "a payout holds the one send slot like any send");
+        s.get_mut(&rid).unwrap().state = SendState::Cancelled;
+        let plain = s.begin(json!({}), "monero_wallet_ui_backend").unwrap();
+        assert_eq!(s.status_json(&plain)["payout"], false, "a plain send is not a payout");
+        assert_eq!(s.status_json(&plain)["wallet"], Value::Null);
+        s.get_mut(&plain).unwrap().state = SendState::Cancelled;
+        assert!(s.begin_payout(json!({}), "zxmr_module", Payout { wallet: String::new(), ..payout() }).is_err(), "a payout names its wallet");
+    }
+
+    #[test]
+    fn revoking_cancels_the_modules_payouts_not_yet_broadcast() {
+        let mut s = Sends::default();
+        let rid = s.begin_payout(json!({}), "zxmr_module", payout()).unwrap();
+        { let r = s.get_mut(&rid).unwrap(); r.state = SendState::Previewed; r.tx_handle = Some("tx7".into()); }
+        assert!(s.cancel_payouts("savings", "zxmr_module").is_empty(), "another wallet's grant");
+        assert!(s.cancel_payouts("reserve", "other_module").is_empty(), "another module's grant");
+        assert_eq!(s.cancel_payouts("reserve", "zxmr_module"), vec![(rid.clone(), Some("tx7".to_string()))]);
+        assert_eq!(s.get(&rid).unwrap().state, SendState::Cancelled);
+        assert!(s.get(&rid).unwrap().tx_handle.is_none(), "the handle goes to be disposed");
+
+        // Broadcasting is past stopping, and a plain send is no grant's.
+        let committing = s.begin_payout(json!({}), "zxmr_module", payout()).unwrap();
+        s.get_mut(&committing).unwrap().state = SendState::Committing;
+        assert!(s.cancel_payouts("reserve", "").is_empty());
+        s.get_mut(&committing).unwrap().state = SendState::Sent;
+        let plain = s.begin(json!({}), "zxmr_module").unwrap();
+        assert!(s.cancel_payouts("reserve", "").is_empty());
+        assert_eq!(s.get(&plain).unwrap().state, SendState::Preparing);
     }
 
     #[test]
