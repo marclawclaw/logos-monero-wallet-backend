@@ -27,6 +27,12 @@ Upgrading: a `roles.json` saved when the view held the roles names `monero_walle
 path. Edit the file to name `monero_wallet_ui_backend` to make this permanent; the next `configure`
 also rewrites it.
 
+**Transaction keys.** `reveal_tx_key(password, txid)` is a custodian call that answers
+`{ ok, txid, txKey }`: the secret key of a transaction the open wallet sent (the main key, then any
+additional keys, as wallet RPC `get_tx_key`), with which anyone can check what it paid to an
+address. A pass-through to the engine's `revealTxKey`, which re-checks the password, as
+`reveal_view_key` is; it needs marclawclaw's fork of the wallet core.
+
 **Forgetting a wallet.** `forget_wallet(name)` is a custodian call that removes a wallet for good:
 the engine deletes its files (`deleteWallet`), then its registry entry goes. The list is rebuilt
 from the files on disk, so dropping the entry alone would bring the wallet back. It is refused

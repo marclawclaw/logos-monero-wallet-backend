@@ -168,12 +168,16 @@ enforced by the Runtime. The migration:
 | `revoke_automation(wallet, module)` (`module` empty: all on the wallet) | custodian | `{ ok, revoked: [grant], cancelled: [requestId], warning? }` |
 | `automation_status()` | anyone | `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }] }` |
 | `tx_key(wallet, txid)` | automation on `wallet`, custodian | `{ ok, txid, txKey }` |
+| `reveal_tx_key(password, txid)` (the open wallet; not an automation call) | custodian | `{ ok, txid, txKey }` |
 | `received_outputs(wallet)` | automation on `wallet`, custodian | `{ ok, outputs: [{ index, txid, outputIndex, pubKey, keyImage, amount, account, subaddrIndex, spent, frozen, unlocked, blockHeight, globalIndex }] }` |
 | `signed_key_images(wallet)` | automation on `wallet`, custodian | `{ ok, offset, signedKeyImages: [{ keyImage, signature }] }` (every output) |
 | `sign_message(wallet, address, message)` | automation on `wallet`, custodian | `{ ok, address, signature }` (`SigV2…`; `address` empty: the primary) |
 | `view_secret(wallet)` | automation on `wallet`, custodian | `{ ok, viewKey, address }` |
 | `prepare_payout(wallet, { address, amount \| amountXmr, priority?, accountIndex? })` | automation on `wallet`, custodian | `{ ok, requestId }`; then `send_status` |
 | `confirm_send(requestId)` | approver; or the payout's requester with `duties+payouts` on its wallet | as before |
+
+`reveal_tx_key` is the person's form, for the wallet app: the engine's `revealTxKey`, which
+re-checks the password, as `reveal_view_key` is. A grant does not admit it.
 
 A refusal by the gate is `{ ok: false, error: "not authorized" }`; every other failure is
 `{ ok: false, error }`. Amounts are decimal strings of atomic units. `send_status` and

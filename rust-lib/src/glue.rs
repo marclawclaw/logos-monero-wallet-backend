@@ -63,6 +63,10 @@ pub trait MoneroWalletBackendModule: Send + Sync + 'static {
     /// Pass-through to the engine, which re-checks the password. Never cached here.
     fn reveal_seed(&self, password: String) -> String;
     fn reveal_view_key(&self, password: String) -> String;
+    /// CUSTODIAN. `{ ok, txid, txKey }`: the engine's revealTxKey, which re-checks the password —
+    /// the secret key of a transaction this wallet sent (main key, then any additional keys, as
+    /// wallet RPC `get_tx_key`), to prove a payment to whom it was made. Never cached here.
+    fn reveal_tx_key(&self, password: String, txid: String) -> String;
     /// `{ ok, state: queued|running|done|failed, result?, error? }` for a backend job id.
     fn job_status(&self, job_id: String) -> String;
 
@@ -863,6 +867,11 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
         match core_json(modules().monero_wallet_core_module.reveal_view_key(&password)).and_then(unwrap_result) {
             Ok(v) => ok(v), Err(e) => err(e),
         }
+    }
+
+    fn reveal_tx_key(&self, password: String, txid: String) -> String {
+        if !self.may_custody("reveal_tx_key") { return not_authorized(); }
+        core_reply(modules().monero_wallet_core_module.reveal_tx_key(&password, &txid))
     }
 
     fn job_status(&self, job_id: String) -> String {

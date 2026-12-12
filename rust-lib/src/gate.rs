@@ -133,7 +133,7 @@ pub fn holds_any_role(role_holders: &[String], caller: &Caller) -> bool {
 /// it belongs with opening rather than with spending. A list, so the set is one assertable value.
 pub const CUSTODIAN_METHODS: &[&str] = &[
     "open_wallet", "create_wallet", "restore_from_seed", "restore_from_keys",
-    "change_password", "reveal_seed", "reveal_view_key", "set_active_network",
+    "change_password", "reveal_seed", "reveal_view_key", "reveal_tx_key", "set_active_network",
     // Deleting a wallet's files is as much custody as creating them.
     "forget_wallet",
     // Which daemon the wallet talks to is a privacy and trust decision, and it is device-wide:
@@ -372,6 +372,24 @@ mod tests {
         assert!(!custodian_admits("set_tor_use", &r.custodians, &m("monero_wallet_cli")));
         assert!(custodian_admits("set_local_sends", &r.custodians, &m("monero_wallet_ui_backend")));
         assert!(!custodian_admits("set_local_sends", &r.custodians, &m("monero_wallet_cli")));
+    }
+
+    // A transaction key proves a payment to anyone it is shown to: a secret, so the custodian's
+    // with the password, like the view key. A module with an automation grant has `tx_key`
+    // (no password) on its own wallet instead; it does not thereby hold this.
+    #[test]
+    fn revealing_a_tx_key_with_the_password_is_custodian_only() {
+        let r = Roles::default();
+        assert!(custodian_admits("reveal_tx_key", &r.custodians, &m("monero_wallet_ui_backend")));
+        for who in [m("monero_wallet_ui"), m("zxmr_module"), m("monero_wallet_cli")] {
+            assert!(!custodian_admits("reveal_tx_key", &r.custodians, &who), "{who:?}");
+        }
+        assert!(!custodian_admits("reveal_tx_key", &r.custodians, &Caller::HostAnchor));
+        assert!(!approver_admits("reveal_tx_key", &r.approvers, &m("monero_wallet_ui_backend")), "an approval is not custody");
+        let mut a = Automation::default();
+        a.grant(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#, 1).unwrap();
+        assert!(!custodian_admits("reveal_tx_key", &r.custodians, &m("zxmr_module")), "a grant is not custody");
+        assert!(!AUTOMATION_METHODS.contains(&"reveal_tx_key"), "the password form is not an automation call");
     }
 
     // The app's backend, not its view: the view reaches the wallet only through it.
