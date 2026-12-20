@@ -185,6 +185,9 @@ pub fn canceller_admits(requester: &str, approvers: &[String], caller: &Caller) 
 // Testnet only, and shaped to be replaced: each (wallet, module, method set, expiry) here is one
 // per-method capability grant under LOGOS-MODULE-CAPABILITY-AUTHORITY. See docs/automation.md.
 
+const WHY_UNBOUND: &str = "it was granted before a grant named the wallet's own address, so it cannot be tied to this wallet";
+const WHY_OTHER_WALLET: &str = "the wallet now stored under that name is not the one it was granted on (a different address)";
+
 /// What a grant lets the module do. `duties`: AUTOMATION_METHODS. `duties+payouts`: those, and
 /// confirming its own payouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,13 +208,19 @@ impl Scope {
     pub fn payouts(self) -> bool { self == Scope::DutiesPayouts }
 }
 
-/// One module's automation on one wallet. Times are Unix seconds.
+/// One module's automation on one wallet. Times are Unix seconds. `address` is the wallet's own
+/// primary address when it was granted: a grant is for that wallet, not for whatever is later
+/// stored under its name (a wallet deleted outside `forget_wallet` and restored under the same
+/// name is another wallet). It is empty only in a grant saved before this field existed, which
+/// matches nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
     pub wallet: String,
     pub module: String,
     pub scope: Scope,
+    #[serde(default)]
+    pub address: String,
     #[serde(rename = "grantedAt")]
     pub granted_at: u64,
     #[serde(rename = "expiresAt", default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +231,12 @@ impl Grant {
     /// In force at `now`: no expiry, or not reached yet. An expired grant admits nothing even
     /// before the reactor drops it.
     pub fn live(&self, now: u64) -> bool { self.expires_at.map_or(true, |e| now < e) }
+
+    /// For the wallet open now, whose name and primary address are given: the same name and the
+    /// same address. A grant with no address, or an open wallet with none, is never a match.
+    pub fn is_for(&self, wallet: &str, address: &str) -> bool {
+        !wallet.is_empty() && !address.is_empty() && self.wallet == wallet && self.address == address
+    }
 
     pub fn to_json(&self) -> Value {
         json!({ "wallet": self.wallet, "module": self.module, "scope": self.scope.name(),
@@ -257,25 +272,75 @@ struct AutomationFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Automation {
     grants: Vec<Grant>,
+    /// Grants taken away because the wallet they were for is not the wallet there now (or never
+    /// said which it was), with why. Not saved: it is what the app tells the person, once.
+    dropped: Vec<Dropped>,
+    /// Grants revoked in memory whose removal could not be written to `automation.json`: the file
+    /// still holds them, so they come back at the next start. Not saved. Shown (still hot) until
+    /// a save succeeds.
+    unsaved: Vec<Grant>,
 }
+
+/// A grant that went because it no longer matched its wallet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    pub grant: Grant,
+    pub why: String,
+}
+
+impl Dropped {
+    pub fn to_json(&self) -> Value {
+        let mut v = self.grant.to_json();
+        v["why"] = json!(self.why);
+        v
+    }
+}
+
+/// How many dropped grants are remembered for the app to show.
+const DROPPED_KEPT: usize = 20;
 
 impl Automation {
     pub fn grants(&self) -> &[Grant] { &self.grants }
+    pub fn dropped(&self) -> &[Dropped] { &self.dropped }
+    pub fn unsaved(&self) -> &[Grant] { &self.unsaved }
+
+    /// `gone` was revoked but the file could not be written without it.
+    pub fn note_unsaved(&mut self, gone: &[Grant]) {
+        for g in gone {
+            self.unsaved.retain(|u| !(u.wallet == g.wallet && u.module == g.module));
+            self.unsaved.push(g.clone());
+        }
+    }
+
+    /// The file now says what memory says.
+    pub fn clear_unsaved(&mut self) { self.unsaved.clear(); }
+
+    fn drop_grant(&mut self, grant: Grant, why: &str) {
+        self.dropped.retain(|d| !(d.grant.wallet == grant.wallet && d.grant.module == grant.module));
+        self.dropped.push(Dropped { grant, why: why.into() });
+        if self.dropped.len() > DROPPED_KEPT { self.dropped.remove(0); }
+    }
 
     /// A saved `automation.json`. Unreadable is refused: the caller then serves no grants, the
-    /// fail-closed direction.
+    /// fail-closed direction. A grant saved without the wallet's address (before grants carried
+    /// one) is no grant: it is dropped, and the person grants it again.
     pub fn from_saved(text: &str) -> Result<Self, String> {
         let f: AutomationFile = serde_json::from_str(text).map_err(|e| format!("bad automation file: {e}"))?;
-        Ok(Self { grants: f.grants })
+        let mut a = Self::default();
+        for g in f.grants {
+            if g.address.is_empty() { a.drop_grant(g, WHY_UNBOUND); } else { a.grants.push(g); }
+        }
+        Ok(a)
     }
 
     pub fn to_saved(&self) -> String {
         serde_json::to_string_pretty(&AutomationFile { grants: self.grants.clone() }).unwrap_or_else(|_| "{\"grants\":[]}".into())
     }
 
-    /// Grant `{ wallet, module, scope, expiresAt? }` at `now`. Granting a module again on the same
-    /// wallet replaces its grant (scope, expiry, and when it was granted).
-    pub fn grant(&mut self, grant_json: &str, now: u64) -> Result<Grant, String> {
+    /// Grant `{ wallet, module, scope, expiresAt? }` at `now` on the wallet whose primary address
+    /// is `address`. Granting a module again on the same wallet replaces its grant (scope, expiry,
+    /// and when it was granted).
+    pub fn grant(&mut self, grant_json: &str, address: &str, now: u64) -> Result<Grant, String> {
         let w: GrantWire = serde_json::from_str(grant_json).map_err(|e| format!("bad grant: {e}"))?;
         let wallet = w.wallet.trim().to_string();
         let module = w.module.trim().to_string();
@@ -283,8 +348,11 @@ impl Automation {
         if module.is_empty() || module.chars().any(char::is_whitespace) { return Err("bad module name".into()); }
         let scope = Scope::parse(&w.scope).ok_or_else(|| format!("unknown scope {:?}: duties or duties+payouts", w.scope))?;
         if let Some(e) = w.expires_at { if e <= now { return Err("expiresAt is not in the future".into()); } }
-        let g = Grant { wallet, module, scope, granted_at: now, expires_at: w.expires_at };
+        let address = address.trim().to_string();
+        if address.is_empty() { return Err("the wallet's address is not known".into()); }
+        let g = Grant { wallet, module, scope, address, granted_at: now, expires_at: w.expires_at };
         self.grants.retain(|o| !(o.wallet == g.wallet && o.module == g.module));
+        self.dropped.retain(|d| !(d.grant.wallet == g.wallet && d.grant.module == g.module));
         self.grants.push(g.clone());
         Ok(g)
     }
@@ -298,6 +366,23 @@ impl Automation {
         gone
     }
 
+    /// The wallet open now has this name and this address: take away every grant on that name made
+    /// for another address, and say so in `dropped`. Returns what went. Nothing is dropped for a
+    /// wallet that is not open, whose address is not known.
+    pub fn drop_mismatched(&mut self, open_wallet: &str, open_address: &str) -> Vec<Grant> {
+        if open_wallet.is_empty() || open_address.is_empty() { return Vec::new(); }
+        let (gone, kept): (Vec<Grant>, Vec<Grant>) = self.grants.drain(..)
+            .partition(|g| g.wallet == open_wallet && g.address != open_address);
+        self.grants = kept;
+        for g in &gone { self.drop_grant(g.clone(), WHY_OTHER_WALLET); }
+        gone
+    }
+
+    /// Forget what was dropped for `wallet` (empty: every wallet), once the person has seen it.
+    pub fn clear_dropped(&mut self, wallet: &str) {
+        self.dropped.retain(|d| !wallet.is_empty() && d.grant.wallet != wallet);
+    }
+
     /// Drop the grants expired at `now`; returns them.
     pub fn expire(&mut self, now: u64) -> Vec<Grant> {
         let (gone, kept): (Vec<Grant>, Vec<Grant>) = self.grants.drain(..).partition(|g| !g.live(now));
@@ -305,11 +390,12 @@ impl Automation {
         gone
     }
 
-    /// The caller's grant on `wallet`, if it is a plainly-named module holding a live one.
-    pub fn held(&self, wallet: &str, caller: &Caller, now: u64) -> Option<&Grant> {
+    /// The caller's grant on `wallet`, if it is a plainly-named module holding a live one, for the
+    /// wallet open now: `address` is that wallet's primary address, and a grant made for another
+    /// (or none) is not held.
+    pub fn held(&self, wallet: &str, address: &str, caller: &Caller, now: u64) -> Option<&Grant> {
         let name = caller.named()?;
-        if wallet.is_empty() { return None; }
-        self.grants.iter().find(|g| g.wallet == wallet && g.module == name && g.live(now))
+        self.grants.iter().find(|g| g.module == name && g.live(now) && g.is_for(wallet, address))
     }
 
     /// The caller's live grants, on any wallet.
@@ -321,39 +407,53 @@ impl Automation {
     }
 
     /// `automation_status()`'s body: every live grant, each `hot: true`; `open` when its wallet
-    /// is the one open now.
-    pub fn status_json(&self, now: u64, open_wallet: &str) -> Value {
-        let grants: Vec<Value> = self.grants.iter().filter(|g| g.live(now)).map(|g| {
+    /// is the one open now, by name and address. A grant for the open wallet's name but another
+    /// address is not listed (it is dropped, and shown in `dropped`). `dropped` lists the grants
+    /// taken away since the app last cleared them, each with `why`.
+    pub fn status_json(&self, now: u64, open_wallet: &str, open_address: &str) -> Value {
+        let grants: Vec<Value> = self.grants.iter()
+            .filter(|g| g.live(now) && !(g.wallet == open_wallet && !g.is_for(open_wallet, open_address)))
+            .map(|g| {
+                let mut v = g.to_json();
+                v["hot"] = json!(true);
+                v["open"] = json!(g.is_for(open_wallet, open_address));
+                v
+            }).collect();
+        let dropped: Vec<Value> = self.dropped.iter().map(Dropped::to_json).collect();
+        // Revoked, not yet saved: still hot, as the file would bring each back at the next start.
+        let unsaved: Vec<Value> = self.unsaved.iter().filter(|g| g.live(now)).map(|g| {
             let mut v = g.to_json();
             v["hot"] = json!(true);
-            v["open"] = json!(!open_wallet.is_empty() && g.wallet == open_wallet);
+            v["open"] = json!(g.is_for(open_wallet, open_address));
             v
         }).collect();
-        json!({ "grants": grants })
+        json!({ "grants": grants, "dropped": dropped, "unsaved": unsaved })
     }
 }
 
 /// An automation call on `wallet`: a custodian (any wallet), or a module holding a live grant on
 /// that wallet. A method the registry does not name is refused, as everywhere.
-pub fn automation_admits(method: &str, wallet: &str, custodians: &[String], automation: &Automation, caller: &Caller, now: u64) -> bool {
+pub fn automation_admits(method: &str, wallet: &str, address: &str, custodians: &[String], automation: &Automation, caller: &Caller, now: u64) -> bool {
     AUTOMATION_METHODS.contains(&method)
         && !wallet.is_empty()
-        && (holds_any_role(custodians, caller) || automation.held(wallet, caller, now).is_some())
+        && (holds_any_role(custodians, caller) || automation.held(wallet, address, caller, now).is_some())
 }
 
 /// A module confirming a send without the approver role: only a payout (a send bound to a wallet,
 /// built by prepare_payout) that it requested itself, on a wallet where it holds a live grant
 /// with payouts in scope.
-pub fn payout_confirm_admits(requester: &str, payout_wallet: Option<&str>, automation: &Automation, caller: &Caller, now: u64) -> bool {
+pub fn payout_confirm_admits(requester: &str, payout_wallet: Option<&str>, address: &str, automation: &Automation, caller: &Caller, now: u64) -> bool {
     let Some(wallet) = payout_wallet else { return false };
     !requester.is_empty()
         && caller.named() == Some(requester)
-        && automation.held(wallet, caller, now).is_some_and(|g| g.scope.payouts())
+        && automation.held(wallet, address, caller, now).is_some_and(|g| g.scope.payouts())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ADDR: &str = "9wq792k9sxVZiLn66S3Qzv8QfmtcwkVXC5U8eyp1";
 
     fn m(n: &str) -> Caller { Caller::Module(n.into()) }
     fn holders(names: &[&str]) -> Vec<String> { names.iter().map(|s| s.to_string()).collect() }
@@ -387,7 +487,7 @@ mod tests {
         assert!(!custodian_admits("reveal_tx_key", &r.custodians, &Caller::HostAnchor));
         assert!(!approver_admits("reveal_tx_key", &r.approvers, &m("monero_wallet_ui_backend")), "an approval is not custody");
         let mut a = Automation::default();
-        a.grant(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#, 1).unwrap();
+        a.grant(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#, ADDR, 1).unwrap();
         assert!(!custodian_admits("reveal_tx_key", &r.custodians, &m("zxmr_module")), "a grant is not custody");
         assert!(!AUTOMATION_METHODS.contains(&"reveal_tx_key"), "the password form is not an automation call");
     }
@@ -518,7 +618,7 @@ mod tests {
 
     fn granted(doc: &str) -> Automation {
         let mut a = Automation::default();
-        a.grant(doc, T0).unwrap();
+        a.grant(doc, ADDR, T0).unwrap();
         a
     }
 
@@ -541,17 +641,17 @@ mod tests {
         let a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#);
         let none: Vec<String> = vec![];
         for method in AUTOMATION_METHODS {
-            assert!(automation_admits(method, "reserve", &none, &a, &m_("zxmr_module"), T0), "{method}");
-            assert!(!automation_admits(method, "savings", &none, &a, &m_("zxmr_module"), T0), "another wallet: {method}");
-            assert!(!automation_admits(method, "reserve", &none, &a, &m_("other_module"), T0), "another module: {method}");
-            assert!(!automation_admits(method, "reserve", &none, &a, &Caller::HostAnchor, T0), "the host: {method}");
-            assert!(!automation_admits(method, "reserve", &none, &a,
+            assert!(automation_admits(method, "reserve", ADDR, &none, &a, &m_("zxmr_module"), T0), "{method}");
+            assert!(!automation_admits(method, "savings", ADDR, &none, &a, &m_("zxmr_module"), T0), "another wallet: {method}");
+            assert!(!automation_admits(method, "reserve", ADDR, &none, &a, &m_("other_module"), T0), "another module: {method}");
+            assert!(!automation_admits(method, "reserve", ADDR, &none, &a, &Caller::HostAnchor, T0), "the host: {method}");
+            assert!(!automation_admits(method, "reserve", ADDR, &none, &a,
                 &Caller::Derived { parent: "zxmr_module".into(), leaf: "x".into() }, T0), "derived: {method}");
-            assert!(!automation_admits(method, "", &none, &a, &m_("zxmr_module"), T0), "no wallet named: {method}");
+            assert!(!automation_admits(method, "", ADDR, &none, &a, &m_("zxmr_module"), T0), "no wallet named: {method}");
         }
-        assert!(!automation_admits("open_wallet", "reserve", &none, &a, &m_("zxmr_module"), T0), "a grant is not custody");
-        assert!(!automation_admits("reveal_seed", "reserve", &none, &a, &m_("zxmr_module"), T0), "nor the seed");
-        assert!(!automation_admits("tx_kye", "reserve", &none, &a, &m_("zxmr_module"), T0), "a typo fails closed");
+        assert!(!automation_admits("open_wallet", "reserve", ADDR, &none, &a, &m_("zxmr_module"), T0), "a grant is not custody");
+        assert!(!automation_admits("reveal_seed", "reserve", ADDR, &none, &a, &m_("zxmr_module"), T0), "nor the seed");
+        assert!(!automation_admits("tx_kye", "reserve", ADDR, &none, &a, &m_("zxmr_module"), T0), "a typo fails closed");
     }
 
     #[test]
@@ -559,21 +659,21 @@ mod tests {
         let r = Roles::default();
         let a = Automation::default();
         for method in AUTOMATION_METHODS {
-            assert!(automation_admits(method, "anything", &r.custodians, &a, &m_("monero_wallet_ui_backend"), T0), "{method}");
-            assert!(!automation_admits(method, "anything", &r.custodians, &a, &m_("zxmr_module"), T0), "no grant: {method}");
+            assert!(automation_admits(method, "anything", ADDR, &r.custodians, &a, &m_("monero_wallet_ui_backend"), T0), "{method}");
+            assert!(!automation_admits(method, "anything", ADDR, &r.custodians, &a, &m_("zxmr_module"), T0), "no grant: {method}");
         }
     }
 
     #[test]
     fn a_grant_is_refused_when_malformed() {
         let mut a = Automation::default();
-        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"everything"}"#, T0).is_err(), "unknown scope");
-        assert!(a.grant(r#"{"wallet":"../r","module":"m","scope":"duties"}"#, T0).is_err(), "bad wallet name");
-        assert!(a.grant(r#"{"wallet":"","module":"m","scope":"duties"}"#, T0).is_err());
-        assert!(a.grant(r#"{"wallet":"r","module":"","scope":"duties"}"#, T0).is_err(), "no module");
-        assert!(a.grant(r#"{"wallet":"r","module":"a b","scope":"duties"}"#, T0).is_err());
-        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"duties","expiresAt":1}"#, T0).is_err(), "already expired");
-        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"duties","extra":1}"#, T0).is_err(), "unknown keys refused");
+        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"everything"}"#, ADDR, T0).is_err(), "unknown scope");
+        assert!(a.grant(r#"{"wallet":"../r","module":"m","scope":"duties"}"#, ADDR, T0).is_err(), "bad wallet name");
+        assert!(a.grant(r#"{"wallet":"","module":"m","scope":"duties"}"#, ADDR, T0).is_err());
+        assert!(a.grant(r#"{"wallet":"r","module":"","scope":"duties"}"#, ADDR, T0).is_err(), "no module");
+        assert!(a.grant(r#"{"wallet":"r","module":"a b","scope":"duties"}"#, ADDR, T0).is_err());
+        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"duties","expiresAt":1}"#, ADDR, T0).is_err(), "already expired");
+        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"duties","extra":1}"#, ADDR, T0).is_err(), "unknown keys refused");
         assert!(a.grants().is_empty(), "nothing refused was granted");
     }
 
@@ -581,9 +681,9 @@ mod tests {
     fn a_grant_expires_and_then_admits_nothing() {
         let a = granted(&format!(r#"{{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts","expiresAt":{}}}"#, T0 + 60));
         let none: Vec<String> = vec![];
-        assert!(automation_admits("tx_key", "reserve", &none, &a, &m_("zxmr_module"), T0 + 59));
-        assert!(!automation_admits("tx_key", "reserve", &none, &a, &m_("zxmr_module"), T0 + 60), "expired at expiresAt, before any prune");
-        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &a, &m_("zxmr_module"), T0 + 60));
+        assert!(automation_admits("tx_key", "reserve", ADDR, &none, &a, &m_("zxmr_module"), T0 + 59));
+        assert!(!automation_admits("tx_key", "reserve", ADDR, &none, &a, &m_("zxmr_module"), T0 + 60), "expired at expiresAt, before any prune");
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), ADDR, &a, &m_("zxmr_module"), T0 + 60));
         let mut a = a;
         assert_eq!(a.expire(T0 + 59).len(), 0);
         assert_eq!(a.expire(T0 + 60).len(), 1);
@@ -595,27 +695,27 @@ mod tests {
         let duties = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#);
         let payouts = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
         let z = m_("zxmr_module");
-        assert!(payout_confirm_admits("zxmr_module", Some("reserve"), &payouts, &z, T0), "its own payout, payouts granted");
-        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &duties, &z, T0), "duties alone confirm nothing");
-        assert!(!payout_confirm_admits("other_module", Some("reserve"), &payouts, &z, T0), "another module's payout");
-        assert!(!payout_confirm_admits("zxmr_module", Some("savings"), &payouts, &z, T0), "a payout from a wallet it holds no grant on");
-        assert!(!payout_confirm_admits("zxmr_module", None, &payouts, &z, T0), "a plain send, not a payout");
-        assert!(!payout_confirm_admits("", Some("reserve"), &payouts, &z, T0));
-        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &payouts, &Caller::HostAnchor, T0));
+        assert!(payout_confirm_admits("zxmr_module", Some("reserve"), ADDR, &payouts, &z, T0), "its own payout, payouts granted");
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), ADDR, &duties, &z, T0), "duties alone confirm nothing");
+        assert!(!payout_confirm_admits("other_module", Some("reserve"), ADDR, &payouts, &z, T0), "another module's payout");
+        assert!(!payout_confirm_admits("zxmr_module", Some("savings"), ADDR, &payouts, &z, T0), "a payout from a wallet it holds no grant on");
+        assert!(!payout_confirm_admits("zxmr_module", None, ADDR, &payouts, &z, T0), "a plain send, not a payout");
+        assert!(!payout_confirm_admits("", Some("reserve"), ADDR, &payouts, &z, T0));
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), ADDR, &payouts, &Caller::HostAnchor, T0));
     }
 
     #[test]
     fn revoking_ends_automation_at_once() {
         let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
-        a.grant(r#"{"wallet":"reserve","module":"relay_module","scope":"duties"}"#, T0).unwrap();
-        a.grant(r#"{"wallet":"savings","module":"zxmr_module","scope":"duties"}"#, T0).unwrap();
+        a.grant(r#"{"wallet":"reserve","module":"relay_module","scope":"duties"}"#, ADDR, T0).unwrap();
+        a.grant(r#"{"wallet":"savings","module":"zxmr_module","scope":"duties"}"#, ADDR, T0).unwrap();
         let none: Vec<String> = vec![];
         let gone = a.revoke("reserve", "zxmr_module");
         assert_eq!(gone.len(), 1);
-        assert!(!automation_admits("tx_key", "reserve", &none, &a, &m_("zxmr_module"), T0));
-        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &a, &m_("zxmr_module"), T0));
-        assert!(automation_admits("tx_key", "savings", &none, &a, &m_("zxmr_module"), T0), "its grant on another wallet stays");
-        assert!(automation_admits("tx_key", "reserve", &none, &a, &m_("relay_module"), T0), "another module's grant stays");
+        assert!(!automation_admits("tx_key", "reserve", ADDR, &none, &a, &m_("zxmr_module"), T0));
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), ADDR, &a, &m_("zxmr_module"), T0));
+        assert!(automation_admits("tx_key", "savings", ADDR, &none, &a, &m_("zxmr_module"), T0), "its grant on another wallet stays");
+        assert!(automation_admits("tx_key", "reserve", ADDR, &none, &a, &m_("relay_module"), T0), "another module's grant stays");
         assert_eq!(a.revoke("reserve", "").len(), 1, "an empty module revokes every grant on the wallet");
         assert_eq!(a.grants().len(), 1);
         assert!(a.revoke("reserve", "").is_empty(), "revoking nothing is not an error");
@@ -624,18 +724,18 @@ mod tests {
     #[test]
     fn granting_again_replaces_the_grant() {
         let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
-        a.grant(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#, T0 + 5).unwrap();
+        a.grant(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#, ADDR, T0 + 5).unwrap();
         assert_eq!(a.grants().len(), 1);
         assert_eq!(a.grants()[0].scope, Scope::Duties, "narrowed");
         assert_eq!(a.grants()[0].granted_at, T0 + 5);
-        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), &a, &m_("zxmr_module"), T0 + 5));
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), ADDR, &a, &m_("zxmr_module"), T0 + 5));
     }
 
     #[test]
     fn automation_status_marks_every_grant_hot() {
         let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
-        a.grant(&format!(r#"{{"wallet":"savings","module":"zxmr_module","scope":"duties","expiresAt":{}}}"#, T0 + 10), T0).unwrap();
-        let st = a.status_json(T0, "reserve");
+        a.grant(&format!(r#"{{"wallet":"savings","module":"zxmr_module","scope":"duties","expiresAt":{}}}"#, T0 + 10), ADDR, T0).unwrap();
+        let st = a.status_json(T0, "reserve", ADDR);
         let g = st["grants"].as_array().unwrap();
         assert_eq!(g.len(), 2);
         assert!(g.iter().all(|g| g["hot"] == true), "a wallet with a grant is hot");
@@ -648,19 +748,150 @@ mod tests {
         let savings = g.iter().find(|g| g["wallet"] == "savings").unwrap();
         assert_eq!(savings["open"], false);
         assert_eq!(savings["expiresAt"], T0 + 10);
-        assert_eq!(a.status_json(T0 + 10, "")["grants"].as_array().unwrap().len(), 1, "an expired grant is not listed");
+        assert_eq!(a.status_json(T0 + 10, "", ADDR)["grants"].as_array().unwrap().len(), 1, "an expired grant is not listed");
     }
 
     #[test]
     fn saved_grants_round_trip_and_a_torn_file_is_refused() {
         let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts","expiresAt":1900000000}"#);
-        a.grant(r#"{"wallet":"savings","module":"zxmr_module","scope":"duties"}"#, T0).unwrap();
+        a.grant(r#"{"wallet":"savings","module":"zxmr_module","scope":"duties"}"#, ADDR, T0).unwrap();
         let text = a.to_saved();
         assert!(!text.contains("password"), "a grant holds no secret");
         assert_eq!(Automation::from_saved(&text).unwrap(), a);
         assert!(Automation::from_saved("{").is_err());
         assert!(Automation::from_saved(r#"{"grants":[{"wallet":"r","module":"m","scope":"all","grantedAt":1}]}"#).is_err(), "unknown scope");
         assert!(Automation::from_saved(r#"{"grants":[],"approvers":[]}"#).is_err(), "unknown keys refused");
+    }
+
+    const OTHER: &str = "5Bgq1zD8vWkYTKQqexPVCnrDBr2xwjM3Xjjw9LgF";
+
+    #[test]
+    fn a_grant_is_for_the_wallet_at_its_address_not_the_name() {
+        let a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
+        let none: Vec<String> = vec![];
+        let z = m_("zxmr_module");
+        assert_eq!(a.grants()[0].address, ADDR, "the grant records the wallet's own address");
+        assert!(automation_admits("tx_key", "reserve", ADDR, &none, &a, &z, T0));
+        // A wallet deleted outside forget_wallet and restored under the name has another address.
+        for method in AUTOMATION_METHODS {
+            assert!(!automation_admits(method, "reserve", OTHER, &none, &a, &z, T0), "{method}: another wallet under the name");
+            assert!(!automation_admits(method, "reserve", "", &none, &a, &z, T0), "{method}: no wallet open");
+        }
+        assert!(payout_confirm_admits("zxmr_module", Some("reserve"), ADDR, &a, &z, T0));
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), OTHER, &a, &z, T0), "nor confirm its payout");
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), "", &a, &z, T0));
+    }
+
+    #[test]
+    fn a_grant_needs_the_wallets_address() {
+        let mut a = Automation::default();
+        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"duties"}"#, "", T0).is_err());
+        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"duties"}"#, "  ", T0).is_err());
+        assert!(a.grant(r#"{"wallet":"r","module":"m","scope":"duties","address":"x"}"#, ADDR, T0).is_err(),
+                "the address is the backend's to read, not the caller's to name");
+        assert!(a.grants().is_empty());
+    }
+
+    #[test]
+    fn a_grant_saved_without_an_address_is_no_grant() {
+        let old = r#"{"grants":[{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts","grantedAt":1800000000},
+                                {"wallet":"savings","module":"relay_module","scope":"duties","address":"4Aaa","grantedAt":1800000000}]}"#;
+        let a = Automation::from_saved(old).unwrap();
+        assert_eq!(a.grants().len(), 1, "the grant that names no address is dropped on load");
+        assert_eq!(a.grants()[0].wallet, "savings");
+        let none: Vec<String> = vec![];
+        // Whatever address the open wallet has, the old grant is never a match.
+        for open in [ADDR, OTHER, "4Aaa"] {
+            assert!(!automation_admits("tx_key", "reserve", open, &none, &a, &m_("zxmr_module"), T0));
+            assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), open, &a, &m_("zxmr_module"), T0));
+        }
+        assert_eq!(a.dropped().len(), 1);
+        assert_eq!(a.dropped()[0].grant.module, "zxmr_module");
+        let st = a.status_json(T0, "reserve", ADDR);
+        assert_eq!(st["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(st["dropped"][0]["wallet"], "reserve");
+        assert!(st["dropped"][0]["why"].as_str().unwrap().contains("cannot be tied"), "{st}");
+        // The person grants again, and it holds.
+        let mut a = a;
+        a.grant(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#, ADDR, T0).unwrap();
+        assert!(automation_admits("tx_key", "reserve", ADDR, &none, &a, &m_("zxmr_module"), T0));
+        assert!(a.dropped().is_empty(), "granting again answers what was dropped");
+    }
+
+    #[test]
+    fn a_grant_for_another_wallet_under_the_name_is_dropped_and_said() {
+        let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
+        a.grant(r#"{"wallet":"savings","module":"zxmr_module","scope":"duties"}"#, OTHER, T0).unwrap();
+        // The same wallet open: nothing goes.
+        assert!(a.drop_mismatched("reserve", ADDR).is_empty());
+        // Nothing open, or no address known: nothing goes either, so a closed wallet keeps its grant.
+        assert!(a.drop_mismatched("", "").is_empty());
+        assert!(a.drop_mismatched("reserve", "").is_empty());
+        assert_eq!(a.grants().len(), 2);
+        // Another wallet under the same name: its grant goes, the other wallet's stays.
+        let gone = a.drop_mismatched("reserve", OTHER);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].wallet, "reserve");
+        assert_eq!(a.grants().len(), 1);
+        assert_eq!(a.grants()[0].wallet, "savings");
+        let none: Vec<String> = vec![];
+        assert!(!automation_admits("tx_key", "reserve", OTHER, &none, &a, &m_("zxmr_module"), T0));
+        let st = a.status_json(T0, "reserve", OTHER);
+        assert_eq!(st["dropped"].as_array().unwrap().len(), 1);
+        assert_eq!(st["dropped"][0]["module"], "zxmr_module");
+        assert!(st["dropped"][0]["why"].as_str().unwrap().contains("different address"));
+        // The status never lists a grant that does not match the open wallet, even before a drop.
+        let mut b = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#);
+        let listed = b.status_json(T0, "reserve", OTHER);
+        assert!(listed["grants"].as_array().unwrap().is_empty(), "{listed}");
+        assert_eq!(b.status_json(T0, "reserve", ADDR)["grants"][0]["open"], true);
+        assert_eq!(b.status_json(T0, "", "")["grants"][0]["open"], false, "a closed wallet's grant stays listed, not open");
+        b.drop_mismatched("reserve", OTHER);
+        // Granting it again on the new wallet answers the notice.
+        b.grant(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#, OTHER, T0).unwrap();
+        assert!(b.dropped().is_empty());
+        assert!(automation_admits("tx_key", "reserve", OTHER, &none, &b, &m_("zxmr_module"), T0));
+    }
+
+    #[test]
+    fn the_address_is_saved_and_a_large_expiry_is_an_integer() {
+        let end: u64 = 4_102_444_800; // 2100-01-01
+        let a = granted(&format!(r#"{{"wallet":"reserve","module":"zxmr_module","scope":"duties","expiresAt":{end}}}"#));
+        let text = a.to_saved();
+        assert!(text.contains(&format!("\"expiresAt\": {end}")), "an integer, not a float: {text}");
+        assert!(!text.contains("e+") && !text.contains(&format!("{end}.0")), "{text}");
+        assert!(text.contains(ADDR));
+        assert_eq!(Automation::from_saved(&text).unwrap(), a);
+        assert_eq!(a.status_json(T0, "reserve", ADDR).to_string().contains(&format!("\"expiresAt\":{end}")), true);
+        // A float is not an expiry: refused, never rounded.
+        let mut b = Automation::default();
+        assert!(b.grant(&format!(r#"{{"wallet":"r","module":"m","scope":"duties","expiresAt":{end}.0}}"#), ADDR, T0).is_err());
+        assert!(b.grant(r#"{"wallet":"r","module":"m","scope":"duties","expiresAt":4.1024448e9}"#, ADDR, T0).is_err());
+        assert!(b.grant(r#"{"wallet":"r","module":"m","scope":"duties","expiresAt":18446744073709551615}"#, ADDR, T0).is_ok(), "u64 max parses");
+    }
+
+    #[test]
+    fn a_revoke_that_could_not_be_saved_stays_listed_until_it_is() {
+        let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts"}"#);
+        a.grant(r#"{"wallet":"reserve","module":"relay_module","scope":"duties"}"#, ADDR, T0).unwrap();
+        let none: Vec<String> = vec![];
+        let gone = a.revoke("reserve", "zxmr_module");
+        a.note_unsaved(&gone);
+        // Memory has revoked it: it admits nothing now ...
+        assert!(!automation_admits("tx_key", "reserve", ADDR, &none, &a, &m_("zxmr_module"), T0));
+        assert!(automation_admits("tx_key", "reserve", ADDR, &none, &a, &m_("relay_module"), T0));
+        // ... but the file still holds it, so the status says it is still there, hot.
+        let st = a.status_json(T0, "reserve", ADDR);
+        assert_eq!(st["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(st["unsaved"].as_array().unwrap().len(), 1);
+        assert_eq!(st["unsaved"][0]["module"], "zxmr_module");
+        assert_eq!(st["unsaved"][0]["hot"], true);
+        assert_eq!(st["unsaved"][0]["open"], true);
+        // Noting it twice lists it once; saving clears it.
+        a.note_unsaved(&gone);
+        assert_eq!(a.unsaved().len(), 1);
+        a.clear_unsaved();
+        assert!(a.status_json(T0, "reserve", ADDR)["unsaved"].as_array().unwrap().is_empty());
     }
 
     #[test]

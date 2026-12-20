@@ -26,7 +26,8 @@ Custodians and approvers are sets of module names, from `roles.json` or `configu
 Automation is not one of them: it is a list of grants in `automation.json` in the backend's
 instance directory, made and revoked by a custodian. `configure` does not touch it.
 
-A grant is `{ wallet, module, scope, grantedAt, expiresAt? }` (Unix seconds):
+A grant is `{ wallet, module, scope, grantedAt, expiresAt? }` (Unix seconds), and it also records the
+wallet's own primary `address` (saved in `automation.json`; not part of the request):
 
 - `scope: "duties"` admits `tx_key`, `received_outputs`, `signed_key_images`, `sign_message`,
   `view_secret` and `prepare_payout` on `wallet`. A payout it prepares waits for an approver.
@@ -35,9 +36,25 @@ A grant is `{ wallet, module, scope, grantedAt, expiresAt? }` (Unix seconds):
   `prepare_send`, not another wallet's.
 - `expiresAt`, if given, ends it: at `expiresAt` it admits nothing (no grace), and the reactor
   drops it within seconds, cancels its unbroadcast payouts and emits `automation_changed`.
-- One grant per (wallet, module); granting again replaces it. Several modules may hold grants
+  `expiresAt` is an integer. A float (`4102444800.0`, `4.1024448e9`) is refused, not rounded.
+- One grant per (wallet, module); granting again replaces it, **its expiry included**: a caller
+  that is renewing a grant and means to keep its expiry sends `expiresAt` again (the wallet app
+  does, and shows it). Several modules may hold grants
   on one wallet, and one module on several wallets. A grant on one wallet admits nothing on
   another.
+
+**A grant is for a wallet, not for a name.** A wallet name is a file name, and a wallet deleted
+outside `forget_wallet` (by hand, or by a restore over it) and made again under the same name is
+another wallet. So `grant_automation` takes the wallet's primary address from the engine and
+needs the wallet to be the one open now (`open the wallet first` otherwise: the app only grants
+on the wallet the person has unlocked). Every automation call, `confirm_send` for a payout and
+`automation_status` then require the open wallet to have that address as well as that name. A
+grant whose wallet name is open under another address is dropped within a few seconds (and at
+once on the next call that would use it), its unbroadcast payouts are cancelled, and
+`automation_status` lists it under `dropped` with `why`, until it is granted again or the module
+restarts. A grant saved before grants carried an address is no grant: on load it is dropped the
+same way (`dropped`, and a log line), and the person grants again. A closed wallet's grant is
+kept, as it is not known to have changed.
 
 Granting does not open anything. The person opens the wallet in the app (with the password), as
 always; while it is open, the grant acts. When the app closes it, or opens another, the
@@ -80,25 +97,48 @@ expires after 120 s, as any.
 
 ## State for the app
 
-- `automation_status()` → `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }] }`.
-  Every live grant is `hot: true`; `open` says its wallet is open now, which is when it can act.
+- `automation_status()` → `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }],
+  dropped: [{ wallet, module, scope, grantedAt, expiresAt, why }], unsaved: [grant] }`.
+  Every live grant is `hot: true`; `open` says its wallet (name and address) is open now, which is
+  when it can act. `dropped` is what was taken away because the wallet under its name is not the
+  one it was granted on; the app says so.
 - The event `automation_changed(payload)` carries the same `{ grants }` on every grant, revoke,
   expiry, and forget that dropped grants.
 - The app shows **Hot · automated by \<module\>** on each wallet with a grant, and **Revoke**,
   which calls `revoke_automation(wallet, module)`. That stops the grant at once and cancels the
   module's payouts on the wallet that have not reached broadcast. A payout already broadcasting
   is past stopping.
+- **What revoking cannot undo.** A module that held `duties` may keep the wallet's view key (it
+  keeps seeing what the wallet receives, and with the key images it saw, what it spends) and
+  anything it already signed or sent. Revoking stops what it can do from now on, not what it
+  already has. The app says so next to Revoke, and on the sheet that grants.
+- **A revoke that could not be saved.** The revoke takes effect at once, in memory. If
+  `automation.json` cannot be written, the reply carries a `warning` (the grant comes back when the
+  module restarts), `automation_status` lists the grant under `unsaved` (still `hot`), and the
+  module tries the write again every few seconds and on the next `revoke_automation` for any
+  wallet; once it is written `unsaved` is empty and `automation_changed` says so. The app keeps
+  the hot badge on an `unsaved` grant and shows the warning.
 
 ## The testnet trust model, plainly
 
 This adds a gate in front of the automation calls. It does not make the wallet safe from a
 module that wants to misbehave, because of what is still open around it:
 
-1. **Any module can still call the engine directly.** Its reads (`status`, `balance`,
-   `history`, `receivedOutputs`, …) and its tickets check no caller. That includes
-   `create_transaction` and `commit_transaction`, which take no password once a wallet is
-   open: **any module can spend from an open wallet today**, past the backend's approver. The
-   password forms of the reveal and sign calls check the password, not the caller.
+1. **Any module can still call the engine's reads directly.** `status`, `balance`, `address`,
+   `history` and `listWallets` check no caller. The password forms of the reveal and sign calls
+   check the password, not the caller, so a module that has the password can use them.
+   **Spending is not open any more.** With the engine at the revision below (its commit "Only
+   monero_wallet_backend may build, send or delete"), `create_transaction`,
+   `commit_transaction`, `dispose_transaction` and `deleteWallet` answer `monero_wallet_backend`
+   only, by the caller the host reports, as the `…Unlocked` calls do, so no other module can
+   build or relay a transaction past the backend's approver. They took no password once a wallet
+   was open and checked no caller before that, so before it **any module could spend from an open
+   wallet**; an engine older than that revision still lets it. The command line (the host) is
+   refused too unless the engine's process is started with `MONERO_WALLET_CORE_ALLOW_HOST=1`,
+   which the engine's doctests and tools set and a real install does not. Still open to any
+   caller, and no spend: `close_wallet` and `rescan` (a closed wallet can be spent from by no
+   one, and automation stops), and opening, creating and restoring, which need the wallet's
+   password.
 2. **`configure` is ungated.** Any module can name itself custodian, and then grant itself
    automation, or open wallets whose passwords it has.
 3. **Roles and grants are self-declared module names.** The backend and the engine trust the
@@ -107,6 +147,30 @@ module that wants to misbehave, because of what is still open around it:
    is this backend.
 4. `automation.json` is a plain file in the backend's instance directory. Anything that can
    write there can grant.
+
+**Can a module holding `duties` reach a spend?** Not through those calls, read in the engine
+(`src/wallet_runtime.cpp`) and in the wallet library it wraps (monero 0.18.5.4's `wallet2.cpp`):
+
+- `view_secret` returns the secret view key: it sees every output the wallet receives, never
+  moves one. It is kept after a revoke.
+- `signed_key_images` returns each received output's key image with its signature by that
+  output's key: it shows which outputs are spent (so, with the view key, what the wallet sends)
+  and builds no transaction.
+- `sign_message` is wallet2's `sign` with the spend key over a hash that starts with the fixed
+  tag `MoneroMessageSignature`, the signature mode and the wallet's public keys, followed by the
+  text. A transaction input is a ring signature over a transaction's own hash, so one of these
+  signatures is not a transaction's. What it does give is the wallet's signature on any text the
+  module chooses: it can make the wallet vouch for that text to anyone who checks it. That is the
+  reason `sign_message` is in `duties`.
+- None of them takes or returns a transaction handle, and a spend takes `create_transaction` and
+  `commit_transaction` (above), which the module cannot call. `prepare_payout` builds one through
+  the backend, and `confirm_send` for it needs an approver, or `duties+payouts` for its own.
+
+**Does `commit_transaction` refuse a handle built on a wallet since closed or swapped?** Yes. A
+pending transaction lives in the engine's map under a handle id (`tx1`, `tx2`, …, never reused).
+Closing a wallet empties that map, a wallet cannot be opened while another is open, and `commit`
+looks the handle up in the map under the wallet lock, so a handle from a wallet since closed is
+`unknown txHandle`. (Read from the code; not exercised against a live wallet.)
 
 What the gate does give: no password in the automated module; a module confined to the calls it
 needs, on the wallets it was granted, until revoked or expired; a state the app can show; and one
@@ -164,9 +228,9 @@ enforced by the Runtime. The migration:
 
 | call | who | reply |
 |---|---|---|
-| `grant_automation({ wallet, module, scope, expiresAt? })` | custodian | `{ ok, grant: { wallet, module, scope, grantedAt, expiresAt } }` |
+| `grant_automation({ wallet, module, scope, expiresAt? })` (the open wallet) | custodian | `{ ok, grant: { wallet, module, scope, grantedAt, expiresAt } }` |
 | `revoke_automation(wallet, module)` (`module` empty: all on the wallet) | custodian | `{ ok, revoked: [grant], cancelled: [requestId], warning? }` |
-| `automation_status()` | anyone | `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }] }` |
+| `automation_status()` | anyone | `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }], dropped: [{ wallet, module, scope, grantedAt, expiresAt, why }], unsaved: [{ …grant, hot: true, open }] }` |
 | `tx_key(wallet, txid)` | automation on `wallet`, custodian | `{ ok, txid, txKey }` |
 | `reveal_tx_key(password, txid)` (the open wallet; not an automation call) | custodian | `{ ok, txid, txKey }` |
 | `received_outputs(wallet)` | automation on `wallet`, custodian | `{ ok, outputs: [{ index, txid, outputIndex, pubKey, keyImage, amount, account, subaddrIndex, spent, frozen, unlocked, blockHeight, globalIndex }] }` |
