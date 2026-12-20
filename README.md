@@ -54,7 +54,9 @@ wallet is open, that module may then call `tx_key`, `received_outputs`, `signed_
 `duties+payouts` it may also `confirm_send` the payouts it prepared itself. A payout is exactly one
 transaction for exactly its amount, with change back to the same wallet. A wallet with a grant is
 **hot, its funds at risk**: `automation_status()` and the `automation_changed` event report each
-grant with `hot: true`, so the wallet app shows it with a Revoke button (`revoke_automation`). This
+grant with `hot: true`, so the wallet app shows it with a Revoke button (`revoke_automation`). A
+grant with an `expiresAt` ends then and is kept, saved, in `automation_status().expired` (it admits
+nothing) until it is granted again, revoked or dismissed, or the wallet is forgotten. This
 needs marclawclaw's fork of the wallet core, which this fork's flake pins. The roles, the testnet
 trust model (any module can still call the core directly, `configure` is ungated, role holders are
 self-declared module names) and the mainnet plan on Logos core's per-method capability grants are

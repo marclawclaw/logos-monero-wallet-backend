@@ -37,6 +37,15 @@ wallet's own primary `address` (saved in `automation.json`; not part of the requ
 - `expiresAt`, if given, ends it: at `expiresAt` it admits nothing (no grace), and the reactor
   drops it within seconds, cancels its unbroadcast payouts and emits `automation_changed`.
   `expiresAt` is an integer. A float (`4102444800.0`, `4.1024448e9`) is refused, not rounded.
+  No `expiresAt` is no end date. The wallet app's default is 90 days and it always sends the date
+  explicitly (so a grant forgotten by its owner stops by itself); the backend adds none.
+- **A grant that ended is kept and shown**, not forgotten. When the reactor drops it, it moves to
+  `expired` (saved in `automation.json`, so it survives a restart) and stays listed until the same
+  module is granted that wallet again, a person calls `revoke_automation` for it (this dismisses
+  it), or the wallet is forgotten. It is a record, not a grant: no gate reads that list, `grants`
+  never contains it, and it admits nothing, before or after a reload. At most 20 are kept, the
+  oldest first out. An older `automation.json` without `expired` loads as none. A wallet restored
+  under the same name at another address does not inherit it.
 - One grant per (wallet, module); granting again replaces it, **its expiry included**: a caller
   that is renewing a grant and means to keep its expiry sends `expiresAt` again (the wallet app
   does, and shows it). Several modules may hold grants
@@ -98,12 +107,15 @@ expires after 120 s, as any.
 ## State for the app
 
 - `automation_status()` → `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }],
-  dropped: [{ wallet, module, scope, grantedAt, expiresAt, why }], unsaved: [grant] }`.
+  dropped: [{ wallet, module, scope, grantedAt, expiresAt, why }], unsaved: [grant],
+  expired: [{ wallet, module, scope, grantedAt, expiresAt }] }`.
   Every live grant is `hot: true`; `open` says its wallet (name and address) is open now, which is
   when it can act. `dropped` is what was taken away because the wallet under its name is not the
   one it was granted on; the app says so.
-- The event `automation_changed(payload)` carries the same `{ grants }` on every grant, revoke,
-  expiry, and forget that dropped grants.
+  `expired` is what ended (see Roles); a grant past its end appears there from the second it ends,
+  even before the reactor has moved it, and never in `grants`.
+- The event `automation_changed(payload)` carries the same body (`grants`, `dropped`, `unsaved`,
+  `expired`) on every grant, revoke, expiry, dismissal, and forget that dropped grants.
 - The app shows **Hot · automated by \<module\>** on each wallet with a grant, and **Revoke**,
   which calls `revoke_automation(wallet, module)`. That stops the grant at once and cancels the
   module's payouts on the wallet that have not reached broadcast. A payout already broadcasting
@@ -228,9 +240,9 @@ enforced by the Runtime. The migration:
 
 | call | who | reply |
 |---|---|---|
-| `grant_automation({ wallet, module, scope, expiresAt? })` (the open wallet) | custodian | `{ ok, grant: { wallet, module, scope, grantedAt, expiresAt } }` |
-| `revoke_automation(wallet, module)` (`module` empty: all on the wallet) | custodian | `{ ok, revoked: [grant], cancelled: [requestId], warning? }` |
-| `automation_status()` | anyone | `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }], dropped: [{ wallet, module, scope, grantedAt, expiresAt, why }], unsaved: [{ …grant, hot: true, open }] }` |
+| `grant_automation({ wallet, module, scope, expiresAt? })` (the open wallet; no `expiresAt`: no end date; also clears that module's ended grant) | custodian | `{ ok, grant: { wallet, module, scope, grantedAt, expiresAt } }` |
+| `revoke_automation(wallet, module)` (`module` empty: all on the wallet; also dismisses ended grants it names) | custodian | `{ ok, revoked: [grant], cancelled: [requestId], warning? }` |
+| `automation_status()` | anyone | `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }], dropped: [{ wallet, module, scope, grantedAt, expiresAt, why }], unsaved: [{ …grant, hot: true, open }], expired: [{ wallet, module, scope, grantedAt, expiresAt }] }` |
 | `tx_key(wallet, txid)` | automation on `wallet`, custodian | `{ ok, txid, txKey }` |
 | `reveal_tx_key(password, txid)` (the open wallet; not an automation call) | custodian | `{ ok, txid, txKey }` |
 | `received_outputs(wallet)` | automation on `wallet`, custodian | `{ ok, outputs: [{ index, txid, outputIndex, pubKey, keyImage, amount, account, subaddrIndex, spent, frozen, unlocked, blockHeight, globalIndex }] }` |
