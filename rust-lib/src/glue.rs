@@ -136,15 +136,21 @@ pub trait MoneroWalletBackendModule: Send + Sync + 'static {
     /// reports, and holds only for the wallet at that address (a wallet deleted outside
     /// `forget_wallet` and restored under the same name is another, and inherits nothing).
     /// Granting the same module on the same wallet again replaces its grant, its expiry included:
-    /// a caller that means to keep an expiry sends it again. `expiresAt` is an integer.
+    /// a caller that means to keep an expiry sends it again. No `expiresAt` is no end date (the
+    /// wallet app's 90 days is the app's default, sent explicitly). `expiresAt` is an integer. It
+    /// also clears that module's ended grant on the wallet from `expired`.
     /// Saved in `automation.json`; `configure` does not touch it. Emits automation_changed.
     fn grant_automation(&self, grant_json: String) -> String;
     /// CUSTODIAN. Revoke `module`'s grant on `wallet`, or every grant on it when `module` is
-    /// empty, and cancel the payouts they had prepared and not yet broadcast.
+    /// empty, and cancel the payouts they had prepared and not yet broadcast. It also dismisses the
+    /// ended (`expired`) grants it names.
     /// `{ ok, revoked: [grant], cancelled: [requestId], warning? }`. Emits automation_changed.
     fn revoke_automation(&self, wallet: String, module: String) -> String;
     /// `{ ok, grants: [{ wallet, module, scope, grantedAt, expiresAt, hot: true, open }], dropped:
-    /// [{ wallet, module, scope, grantedAt, expiresAt, why }] }` — every live grant; `open` when
+    /// [{ wallet, module, scope, grantedAt, expiresAt, why }], expired: [{ wallet, module, scope,
+    /// grantedAt, expiresAt }] }` — every live grant; `expired` lists grants that reached their end
+    /// (they admit nothing; kept, across a restart, until granted again, revoked, or the wallet is
+    /// forgotten; at most 20); `open` when
     /// its wallet is the one open now (by name and address), which is when the grant can act.
     /// `dropped` lists grants taken away since the module started, with why: a grant made for
     /// another wallet than the one now under its name, or saved before grants carried an address.
@@ -895,7 +901,9 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
         if outcome.is_ok() {
             let _ = g.registry.remove(&name).map_err(|e| eprintln!("monero_wallet_backend: registry persist failed: {e}"));
             g.automation.clear_dropped(&name);
-            if !g.automation.revoke(&name, "").is_empty() {
+            // A grant that ended is forgotten with the wallet, as one in force is.
+            let ended = g.automation.clear_expired(&name, "");
+            if !g.automation.revoke(&name, "").is_empty() || ended > 0 {
                 grants_gone = true;
                 let _ = Self::save_automation(&mut g).map_err(|e| eprintln!("monero_wallet_backend: automation.json persist failed: {e}"));
             }
@@ -1229,17 +1237,22 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
         if !self.may_custody("revoke_automation") { return not_authorized(); }
         let module = module.trim().to_string();
         let mut retried = false;
+        let mut ended_gone = false;
         let (gone, saved) = {
             let mut g = self.inner.lock().unwrap();
             let gone = g.automation.revoke(&wallet, &module);
-            retried = gone.is_empty() && !g.automation.unsaved().is_empty();
+            // Revoking also dismisses an ended grant of that module (every one on the wallet, when
+            // `module` is empty).
+            let dismissed = g.automation.clear_expired(&wallet, &module);
+            retried = gone.is_empty() && dismissed == 0 && !g.automation.unsaved().is_empty();
             // Also when nothing more went but an earlier revoke is still unsaved: this retries it.
-            let saved = if gone.is_empty() && g.automation.unsaved().is_empty() { Ok(()) } else { Self::save_automation(&mut g) };
+            let saved = if gone.is_empty() && dismissed == 0 && g.automation.unsaved().is_empty() { Ok(()) } else { Self::save_automation(&mut g) };
+            ended_gone = dismissed > 0;
             if saved.is_err() { g.automation.note_unsaved(&gone); }
             (gone, saved)
         };
         let cancelled = Self::cancel_payouts(&self.inner, &wallet, &module);
-        if !gone.is_empty() || (retried && saved.is_ok()) {
+        if !gone.is_empty() || ended_gone || (retried && saved.is_ok()) {
             for gr in &gone { eprintln!("monero_wallet_backend: automation of {} by {} revoked", gr.wallet, gr.module); }
             emit_automation_changed(&Self::automation_payload(&self.inner));
         }

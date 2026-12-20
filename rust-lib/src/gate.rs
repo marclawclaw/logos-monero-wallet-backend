@@ -267,6 +267,10 @@ struct GrantWire {
 #[serde(deny_unknown_fields)]
 struct AutomationFile {
     grants: Vec<Grant>,
+    /// Grants that reached their end and are kept for the person to see (renew, dismiss). Absent
+    /// in a file saved before this existed: it loads as none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    expired: Vec<Grant>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -275,6 +279,10 @@ pub struct Automation {
     /// Grants taken away because the wallet they were for is not the wallet there now (or never
     /// said which it was), with why. Not saved: it is what the app tells the person, once.
     dropped: Vec<Dropped>,
+    /// Grants that reached their end, kept (and saved) until the same module is granted that wallet
+    /// again, a person revokes or dismisses them, or the wallet is forgotten. They are NOT grants:
+    /// no gate reads this list, and nothing here admits anything. Bounded by EXPIRED_KEPT.
+    expired: Vec<Grant>,
     /// Grants revoked in memory whose removal could not be written to `automation.json`: the file
     /// still holds them, so they come back at the next start. Not saved. Shown (still hot) until
     /// a save succeeds.
@@ -299,10 +307,29 @@ impl Dropped {
 /// How many dropped grants are remembered for the app to show.
 const DROPPED_KEPT: usize = 20;
 
+/// How many ended grants are remembered (saved) for the app to show; the oldest go first.
+pub const EXPIRED_KEPT: usize = 20;
+
 impl Automation {
     pub fn grants(&self) -> &[Grant] { &self.grants }
     pub fn dropped(&self) -> &[Dropped] { &self.dropped }
     pub fn unsaved(&self) -> &[Grant] { &self.unsaved }
+    /// Grants that reached their end. Not in force: see the field.
+    pub fn expired(&self) -> &[Grant] { &self.expired }
+
+    fn note_expired(&mut self, grant: Grant) {
+        self.expired.retain(|e| !(e.wallet == grant.wallet && e.module == grant.module));
+        self.expired.push(grant);
+        while self.expired.len() > EXPIRED_KEPT { self.expired.remove(0); }
+    }
+
+    /// Forget the ended grants of `module` on `wallet` (`module` empty: every module on it), as a
+    /// person's dismissal, a revoke or a forgotten wallet does. Returns how many went.
+    pub fn clear_expired(&mut self, wallet: &str, module: &str) -> usize {
+        let before = self.expired.len();
+        self.expired.retain(|e| !(e.wallet == wallet && (module.is_empty() || e.module == module)));
+        before - self.expired.len()
+    }
 
     /// `gone` was revoked but the file could not be written without it.
     pub fn note_unsaved(&mut self, gone: &[Grant]) {
@@ -330,11 +357,17 @@ impl Automation {
         for g in f.grants {
             if g.address.is_empty() { a.drop_grant(g, WHY_UNBOUND); } else { a.grants.push(g); }
         }
+        // An ended grant never comes back as a grant, and one that a live grant has since replaced
+        // is not listed beside it.
+        for e in f.expired {
+            if !a.grants.iter().any(|g| g.wallet == e.wallet && g.module == e.module) { a.note_expired(e); }
+        }
         Ok(a)
     }
 
     pub fn to_saved(&self) -> String {
-        serde_json::to_string_pretty(&AutomationFile { grants: self.grants.clone() }).unwrap_or_else(|_| "{\"grants\":[]}".into())
+        serde_json::to_string_pretty(&AutomationFile { grants: self.grants.clone(), expired: self.expired.clone() })
+            .unwrap_or_else(|_| "{\"grants\":[]}".into())
     }
 
     /// Grant `{ wallet, module, scope, expiresAt? }` at `now` on the wallet whose primary address
@@ -353,6 +386,8 @@ impl Automation {
         let g = Grant { wallet, module, scope, address, granted_at: now, expires_at: w.expires_at };
         self.grants.retain(|o| !(o.wallet == g.wallet && o.module == g.module));
         self.dropped.retain(|d| !(d.grant.wallet == g.wallet && d.grant.module == g.module));
+        // Granting again is the renewal: what had ended is no longer shown as ended.
+        self.expired.retain(|e| !(e.wallet == g.wallet && e.module == g.module));
         self.grants.push(g.clone());
         Ok(g)
     }
@@ -375,6 +410,8 @@ impl Automation {
             .partition(|g| g.wallet == open_wallet && g.address != open_address);
         self.grants = kept;
         for g in &gone { self.drop_grant(g.clone(), WHY_OTHER_WALLET); }
+        // An ended grant on that name was for another wallet too: not shown as this one's.
+        self.expired.retain(|e| !(e.wallet == open_wallet && e.address != open_address));
         gone
     }
 
@@ -383,10 +420,12 @@ impl Automation {
         self.dropped.retain(|d| !wallet.is_empty() && d.grant.wallet != wallet);
     }
 
-    /// Drop the grants expired at `now`; returns them.
+    /// Take the grants expired at `now` out of force, keep them as ended (see `expired`); returns
+    /// them.
     pub fn expire(&mut self, now: u64) -> Vec<Grant> {
         let (gone, kept): (Vec<Grant>, Vec<Grant>) = self.grants.drain(..).partition(|g| !g.live(now));
         self.grants = kept;
+        for g in &gone { self.note_expired(g.clone()); }
         gone
     }
 
@@ -427,7 +466,17 @@ impl Automation {
             v["open"] = json!(g.is_for(open_wallet, open_address));
             v
         }).collect();
-        json!({ "grants": grants, "dropped": dropped, "unsaved": unsaved })
+        // Ended: those already moved here, and any grant past its end that the reactor has not
+        // moved yet (so the app never sees a gap between "live" and "ended"). Never in `grants`.
+        let mut ended: Vec<&Grant> = self.expired.iter()
+            .filter(|e| !self.grants.iter().any(|g| g.wallet == e.wallet && g.module == e.module && g.live(now)))
+            .collect();
+        for g in self.grants.iter().filter(|g| !g.live(now)) {
+            ended.retain(|e| !(e.wallet == g.wallet && e.module == g.module));
+            ended.push(g);
+        }
+        let expired: Vec<Value> = ended.iter().map(|g| g.to_json()).collect();
+        json!({ "grants": grants, "dropped": dropped, "unsaved": unsaved, "expired": expired })
     }
 }
 
@@ -688,6 +737,154 @@ mod tests {
         assert_eq!(a.expire(T0 + 59).len(), 0);
         assert_eq!(a.expire(T0 + 60).len(), 1);
         assert!(a.grants().is_empty());
+    }
+
+    // ── Ended grants ────────────────────────────────────────────────────────────────────────
+
+    fn ended_at(end: u64) -> Automation {
+        granted(&format!(r#"{{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts","expiresAt":{end}}}"#))
+    }
+
+    /// No gate may count a grant that ended: not the calls, not a payout confirm, not what the
+    /// module holds, not the status's `grants`.
+    fn assert_not_live(a: &Automation, now: u64) {
+        let none: Vec<String> = vec![];
+        let who = m_("zxmr_module");
+        for method in AUTOMATION_METHODS {
+            assert!(!automation_admits(method, "reserve", ADDR, &none, a, &who, now), "{method} admitted by an ended grant");
+        }
+        assert!(!payout_confirm_admits("zxmr_module", Some("reserve"), ADDR, a, &who, now));
+        assert!(a.held("reserve", ADDR, &who, now).is_none());
+        assert!(a.held_by(&who, now).is_empty());
+        assert!(a.status_json(now, "reserve", ADDR)["grants"].as_array().unwrap().is_empty(), "listed as live");
+        assert!(a.status_json(now, "reserve", ADDR)["unsaved"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_ended_grant_is_listed_as_expired_and_admits_nothing() {
+        let mut a = ended_at(T0 + 60);
+        assert!(a.status_json(T0 + 59, "reserve", ADDR)["expired"].as_array().unwrap().is_empty(), "not ended yet");
+        // At the end, before the reactor has moved it: already listed as ended, never as live.
+        assert_not_live(&a, T0 + 60);
+        let st = a.status_json(T0 + 60, "reserve", ADDR);
+        assert_eq!(st["expired"].as_array().unwrap().len(), 1);
+        assert_eq!(st["expired"][0], json!({ "wallet": "reserve", "module": "zxmr_module", "scope": "duties+payouts",
+                                              "grantedAt": T0, "expiresAt": T0 + 60 }));
+        // After the reactor moved it: the same, once.
+        assert_eq!(a.expire(T0 + 61).len(), 1);
+        assert!(a.grants().is_empty());
+        assert_eq!(a.expired().len(), 1);
+        assert_not_live(&a, T0 + 61);
+        assert_eq!(a.status_json(T0 + 61, "reserve", ADDR)["expired"].as_array().unwrap().len(), 1);
+        // Even a clock that goes back (a wrong clock) does not make it live again.
+        assert_not_live(&a, T0);
+    }
+
+    #[test]
+    fn a_grant_with_no_end_date_never_ends() {
+        let mut a = granted(r#"{"wallet":"reserve","module":"zxmr_module","scope":"duties"}"#);
+        assert!(a.expire(u64::MAX).is_empty());
+        let st = a.status_json(u64::MAX, "reserve", ADDR);
+        assert!(st["expired"].as_array().unwrap().is_empty());
+        assert_eq!(st["grants"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_ended_grant_survives_a_restart_and_is_still_not_live() {
+        let mut a = ended_at(T0 + 60);
+        a.expire(T0 + 61);
+        let text = a.to_saved();
+        assert!(text.contains("\"expired\""), "{text}");
+        let b = Automation::from_saved(&text).unwrap();
+        assert_eq!(b, a);
+        assert_not_live(&b, T0 + 61);
+        assert_eq!(b.status_json(T0 + 61, "reserve", ADDR)["expired"][0]["expiresAt"], T0 + 60);
+        // A file written before the reactor moved it (the grant is still under `grants`): ended too.
+        let c = Automation::from_saved(&ended_at(T0 + 60).to_saved()).unwrap();
+        assert_not_live(&c, T0 + 61);
+        assert_eq!(c.status_json(T0 + 61, "reserve", ADDR)["expired"].as_array().unwrap().len(), 1);
+        // A hand-written file that lists the same grant as ended and in force: the one in force wins,
+        // and an entry in `expired` is never read as a grant.
+        let both = format!(r#"{{"grants":[{{"wallet":"reserve","module":"zxmr_module","scope":"duties","address":"{ADDR}","grantedAt":{T0}}}],
+            "expired":[{{"wallet":"reserve","module":"zxmr_module","scope":"duties","address":"{ADDR}","grantedAt":1,"expiresAt":2}}]}}"#);
+        let d = Automation::from_saved(&both).unwrap();
+        assert!(d.expired().is_empty());
+        assert_eq!(d.grants().len(), 1);
+        let only = format!(r#"{{"grants":[],"expired":[{{"wallet":"reserve","module":"zxmr_module","scope":"duties+payouts","address":"{ADDR}","grantedAt":1}}]}}"#);
+        assert_not_live(&Automation::from_saved(&only).unwrap(), T0);
+    }
+
+    #[test]
+    fn a_file_saved_before_ended_grants_still_loads() {
+        let old = format!(r#"{{"grants":[{{"wallet":"reserve","module":"zxmr_module","scope":"duties","address":"{ADDR}","grantedAt":{T0},"expiresAt":{}}}]}}"#, T0 + 5);
+        let a = Automation::from_saved(&old).unwrap();
+        assert_eq!(a.grants().len(), 1);
+        assert!(a.expired().is_empty());
+        assert!(a.status_json(T0, "reserve", ADDR)["expired"].as_array().unwrap().is_empty());
+        // And a file with none ended is written the old way, so an older module reads it.
+        assert!(!a.to_saved().contains("expired"));
+    }
+
+    #[test]
+    fn granting_the_module_again_clears_what_ended() {
+        let mut a = ended_at(T0 + 60);
+        a.expire(T0 + 61);
+        a.grant(r#"{"wallet":"reserve","module":"other_module","scope":"duties"}"#, ADDR, T0 + 62).unwrap();
+        assert_eq!(a.expired().len(), 1, "another module's grant does not clear it");
+        a.grant(&format!(r#"{{"wallet":"reserve","module":"zxmr_module","scope":"duties","expiresAt":{}}}"#, T0 + 1000), ADDR, T0 + 62).unwrap();
+        assert!(a.expired().is_empty());
+        let st = a.status_json(T0 + 62, "reserve", ADDR);
+        assert!(st["expired"].as_array().unwrap().is_empty());
+        assert_eq!(st["grants"].as_array().unwrap().len(), 2);
+        // A refused grant clears nothing.
+        let mut b = ended_at(T0 + 60);
+        b.expire(T0 + 61);
+        assert!(b.grant(r#"{"wallet":"reserve","module":"zxmr_module","scope":"nope"}"#, ADDR, T0 + 62).is_err());
+        assert_eq!(b.expired().len(), 1);
+    }
+
+    #[test]
+    fn dismissing_an_ended_grant_names_the_module_or_the_whole_wallet() {
+        let mut a = ended_at(T0 + 60);
+        a.grant(&format!(r#"{{"wallet":"reserve","module":"other_module","scope":"duties","expiresAt":{}}}"#, T0 + 60), ADDR, T0).unwrap();
+        a.grant(&format!(r#"{{"wallet":"savings","module":"zxmr_module","scope":"duties","expiresAt":{}}}"#, T0 + 60), ADDR, T0).unwrap();
+        a.expire(T0 + 61);
+        assert_eq!(a.expired().len(), 3);
+        assert_eq!(a.clear_expired("reserve", "zxmr_module"), 1);
+        assert_eq!(a.clear_expired("reserve", "zxmr_module"), 0, "nothing left to dismiss");
+        assert_eq!(a.clear_expired("reserve", ""), 1, "empty module: every one on the wallet");
+        assert_eq!(a.expired().len(), 1);
+        assert_eq!(a.expired()[0].wallet, "savings", "another wallet's is untouched");
+    }
+
+    #[test]
+    fn a_wallet_under_the_name_at_another_address_inherits_no_ended_grant() {
+        let mut a = ended_at(T0 + 60);
+        a.expire(T0 + 61);
+        a.drop_mismatched("reserve", ADDR);
+        assert_eq!(a.expired().len(), 1, "same wallet: kept");
+        a.drop_mismatched("savings", OTHER);
+        assert_eq!(a.expired().len(), 1, "another name: kept");
+        a.drop_mismatched("reserve", OTHER);
+        assert!(a.expired().is_empty(), "the name now holds another wallet");
+    }
+
+    #[test]
+    fn the_ended_list_is_bounded_and_keeps_the_newest() {
+        let mut a = Automation::default();
+        for i in 0..(EXPIRED_KEPT + 5) {
+            a.grant(&format!(r#"{{"wallet":"w{i}","module":"zxmr_module","scope":"duties","expiresAt":{}}}"#, T0 + 10), ADDR, T0).unwrap();
+        }
+        a.expire(T0 + 10);
+        assert_eq!(a.expired().len(), EXPIRED_KEPT);
+        assert!(a.expired().iter().any(|g| g.wallet == format!("w{}", EXPIRED_KEPT + 4)), "newest kept");
+        assert!(!a.expired().iter().any(|g| g.wallet == "w0"), "oldest gone");
+        assert!(Automation::from_saved(&a.to_saved()).unwrap().expired().len() <= EXPIRED_KEPT);
+        // A hand-made file with too many is cut on load, not refused.
+        let many: Vec<String> = (0..EXPIRED_KEPT + 10).map(|i| format!(
+            r#"{{"wallet":"w{i}","module":"m","scope":"duties","address":"{ADDR}","grantedAt":1,"expiresAt":2}}"#)).collect();
+        let big = Automation::from_saved(&format!(r#"{{"grants":[],"expired":[{}]}}"#, many.join(","))).unwrap();
+        assert_eq!(big.expired().len(), EXPIRED_KEPT);
     }
 
     #[test]
