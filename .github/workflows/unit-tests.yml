@@ -52,7 +52,7 @@ jobs:
         # by name: the two that decide whether a transaction can be lost or duplicated, the one
         # that keeps an unknown outcome from being reported as a failure, the four that hold
         # the role gate's shape, the two that keep a send attributed to its requester, the one
-        # that refuses to delete a wallet something still holds, and the eight that hold
+        # that refuses to delete a wallet something still holds, and the ones that hold
         # automation to its wallet, its scope, its own payouts, its expiry and its revocation, and the
         # one that keeps a transaction key the custodian's.
         run: |
@@ -78,6 +78,11 @@ jobs:
                    a_module_confirms_only_its_own_payouts_and_only_with_payouts_in_scope \
                    revoking_ends_automation_at_once \
                    automation_status_marks_every_grant_hot \
+                   a_grant_is_for_the_wallet_at_its_address_not_the_name \
+                   a_grant_saved_without_an_address_is_no_grant \
+                   a_grant_for_another_wallet_under_the_name_is_dropped_and_said \
+                   a_revoke_that_could_not_be_saved_stays_listed_until_it_is \
+                   the_address_is_saved_and_a_large_expiry_is_an_integer \
                    a_payout_is_exactly_one_transaction_for_the_exact_amount \
                    revoking_cancels_the_modules_payouts_not_yet_broadcast \
                    revealing_a_tx_key_with_the_password_is_custodian_only; do

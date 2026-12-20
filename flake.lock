@@ -1469,17 +1469,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1797066190,
-        "narHash": "sha256-nBc0Yx6CIGoYYby8AFSYjCywHyedJBr8Dz6cZsx0/Rs=",
+        "lastModified": 1797736723,
+        "narHash": "sha256-OF6HngCl5dTExFDQxL1rWq9TYfmcCPxZr7zjpYICv7E=",
         "owner": "marclawclaw",
         "repo": "logos-monero-wallet-core-module",
-        "rev": "067d580f6f5d756e444e24e54f54fb9b65d26538",
+        "rev": "f40ff07cec415c668cd11f183dd12cc7c150d4e3",
         "type": "github"
       },
       "original": {
         "owner": "marclawclaw",
         "repo": "logos-monero-wallet-core-module",
-        "rev": "067d580f6f5d756e444e24e54f54fb9b65d26538",
+        "rev": "f40ff07cec415c668cd11f183dd12cc7c150d4e3",
         "type": "github"
       }
     },
