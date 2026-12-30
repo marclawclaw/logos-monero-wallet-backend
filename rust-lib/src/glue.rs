@@ -1,4 +1,4 @@
-//! Logos module glue for `monero_wallet_backend` (rust-first authoring).
+//! Logos module glue for `phi_monero_wallet_backend` (rust-first authoring).
 //!
 //! `concurrency: "multi"`: every method takes `&self`; state lives behind a `Mutex`. A reactor
 //! thread drives the engine's tickets, polls sync/balances into events, and expires stale
@@ -15,13 +15,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::gate;
+use crate::{gate, model};
 use crate::model::{can_change_network, effective_network, forget_refusal, format_xmr, is_network, normalize_history, parse_xmr, payout_refusal, Payout, Registry, SendState, Sends, WalletMeta, NETWORKS};
 
-pub trait MoneroWalletBackendModule: Send + Sync + 'static {
+pub trait PhiMoneroWalletBackendModule: Send + Sync + 'static {
     /// Name who holds the two roles: `{ approvers?, custodians? }` → `{ ok, approvers, custodians }`.
     /// TOTAL — a role the document does not name is held by nobody — and in force at once, on a
-    /// module serving the defaults (`monero_wallet_ui_backend`, the wallet app's backend, holds both
+    /// module serving the defaults (`phi_monero_wallet_ui_backend`, the wallet app's backend, holds both
     /// roles: Monero's password is a once-per-session unlock, so the surface that spends is the
     /// surface that unlocks) since it loaded. A malformed document is refused and the roles in force stay.
     ///
@@ -98,9 +98,11 @@ pub trait MoneroWalletBackendModule: Send + Sync + 'static {
     /// Refused while a wallet is open, because wallet2 binds its daemon at init.
     fn set_node_config(&self, config_json: String) -> String;
     /// The active network's "Use Tor for", from the node module: `{ ok, network, torUse:
-    /// all|identifying|none, torUseChosen, existing }`.
+    /// all|identifying|none, torUseChosen, existing }`. `torUseChosen` is also true where the person
+    /// kept a setting the node module would not let this wallet store, then with `torUseFixed: true`.
     fn tor_use(&self) -> String;
     /// CUSTODIAN. Store the user's choice for the active network; refused while a wallet is open.
+    /// Where the node module refuses this wallet, the mode already in use is kept, any other refused.
     fn set_tor_use(&self, mode: String) -> String;
     /// CUSTODIAN. With your own node, where the active network's payments go: `servers` (a public
     /// node over Tor) or `node`. `{ ok, network, localSends, localSendsChosen,
@@ -184,7 +186,7 @@ pub trait MoneroWalletBackendModule: Send + Sync + 'static {
     fn on_context_ready(&self, _ctx: &RustModuleContext) {}
 }
 
-pub trait MoneroWalletBackendModuleEvents {
+pub trait PhiMoneroWalletBackendModuleEvents {
     /// The engine's state moved; payload is wallet_status()'s shape.
     fn wallet_state_changed(&self, payload: String);
     /// `{ walletHeight, daemonHeight, percent, synchronized }`, on every change.
@@ -223,6 +225,11 @@ struct Inner {
     last_sync: Value,
     last_balance: (String, String),
     node_ready: bool,
+    /// Networks where the person kept a "Use Tor for" the node module would not let us store: the
+    /// mode they kept. Saved in `settings.json`.
+    tor_kept: model::TorKept,
+    /// Networks whose Tor route was asked for in this run, for `tor_kept`.
+    tor_followed: std::collections::BTreeSet<String>,
     /// Automation grants, and where they are saved (`automation.json`).
     automation: gate::Automation,
     automation_path: Option<std::path::PathBuf>,
@@ -241,7 +248,7 @@ impl Default for MoneroWalletBackendModuleImpl {
                 registry: Registry::new(None), settings_path: None, active: "stagenet".into(),
                 jobs: HashMap::new(), next_job: 1, sends: Sends::default(),
                 last_state: String::new(), last_sync: Value::Null, last_balance: (String::new(), String::new()),
-                node_ready: false,
+                node_ready: false, tor_kept: Default::default(), tor_followed: Default::default(),
                 automation: gate::Automation::default(), automation_path: None,
             })),
             reactor: Mutex::new(None),
@@ -285,7 +292,7 @@ fn open_wallet_name() -> String { open_wallet().0 }
 /// The open wallet's name and primary address, or two empty strings. The address is the engine's
 /// own, read from the wallet it has open: what a grant is tied to, as a name is only a filename.
 fn open_wallet() -> (String, String) {
-    let Ok(st) = modules().monero_wallet_core_module.status().map(obj) else { return Default::default() };
+    let Ok(st) = modules().phi_monero_wallet_core_module.status().map(obj) else { return Default::default() };
     if !matches!(st.get("state").and_then(Value::as_str), Some("ready" | "syncing")) { return Default::default(); }
     let get = |k: &str| st.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     (get("wallet"), get("address"))
@@ -314,7 +321,7 @@ impl MoneroWalletBackendModuleImpl {
     /// A wallet is open or opening. The node module locks its settings too, once the engine
     /// reports the open; this also covers an engine that does not report it.
     fn wallet_in_use(&self) -> bool {
-        let state = modules().monero_wallet_core_module.status().ok()
+        let state = modules().phi_monero_wallet_core_module.status().ok()
             .and_then(|s| s.get("state").and_then(|v| v.as_str().map(str::to_string)))
             .unwrap_or_default();
         state != "no_wallet" && !state.is_empty() && state != "failed"
@@ -348,13 +355,13 @@ impl MoneroWalletBackendModuleImpl {
             let mut g = inner.lock().unwrap();
             let dropped = g.automation.drop_mismatched(&name, &address);
             if !dropped.is_empty() {
-                let _ = Self::save_automation(&mut g).map_err(|e| eprintln!("monero_wallet_backend: automation.json persist failed: {e}"));
+                let _ = Self::save_automation(&mut g).map_err(|e| eprintln!("phi_monero_wallet_backend: automation.json persist failed: {e}"));
             }
             dropped
         };
         if !dropped.is_empty() {
             for d in &dropped {
-                eprintln!("monero_wallet_backend: automation of {} by {} dropped: the wallet named {} is not the one it was granted on",
+                eprintln!("phi_monero_wallet_backend: automation of {} by {} dropped: the wallet named {} is not the one it was granted on",
                           d.wallet, d.module, d.wallet);
                 Self::cancel_payouts(inner, &d.wallet, &d.module);
             }
@@ -388,7 +395,7 @@ impl MoneroWalletBackendModuleImpl {
         for (rid, handle) in &cancelled {
             emit_send_status_changed(rid, "cancelled");
             if let Some(h) = handle {
-                let _ = modules().monero_wallet_core_module.start_job("dispose_transaction", &map_of(json!({ "txHandle": h })));
+                let _ = modules().phi_monero_wallet_core_module.start_job("dispose_transaction", &map_of(json!({ "txHandle": h })));
             }
         }
         cancelled.into_iter().map(|(rid, _)| rid).collect()
@@ -409,7 +416,7 @@ impl MoneroWalletBackendModuleImpl {
     }
 
     fn start_core_job(&self, kind: &str, params: Value, wallet: &str, meta: Option<WalletMeta>) -> String {
-        let core = modules().monero_wallet_core_module;
+        let core = modules().phi_monero_wallet_core_module;
         let v = match core_json(core.start_job(kind, &map_of(params))).and_then(unwrap_result) {
             Ok(v) => v,
             Err(e) => return err(e),
@@ -428,7 +435,7 @@ impl MoneroWalletBackendModuleImpl {
     }
 
     fn current_network(&self) -> String {
-        let st = modules().monero_wallet_core_module.status().map(obj).unwrap_or(Value::Null);
+        let st = modules().phi_monero_wallet_core_module.status().map(obj).unwrap_or(Value::Null);
         let g = self.inner.lock().unwrap();
         effective_network(&st, &g.active).into()
     }
@@ -436,8 +443,8 @@ impl MoneroWalletBackendModuleImpl {
     fn persist_settings(g: &Inner) {
         if let Some(p) = g.settings_path.as_ref() {
             let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, json!({ "activeNetwork": g.active }).to_string()).is_ok() {
-                let _ = std::fs::rename(&tmp, p).map_err(|e| eprintln!("monero_wallet_backend: settings persist failed: {e}"));
+            if std::fs::write(&tmp, json!({ "activeNetwork": g.active, "torUseKept": g.tor_kept }).to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, p).map_err(|e| eprintln!("phi_monero_wallet_backend: settings persist failed: {e}"));
             }
         }
     }
@@ -458,6 +465,19 @@ impl MoneroWalletBackendModuleImpl {
             }
             Some("configured") => inner.lock().unwrap().node_ready = true,
             _ => {}
+        }
+    }
+
+    /// A node module that stored the choice follows Tor from then on; for one we could only keep,
+    /// asking for the route does the same, so the node is checked over Tor before a wallet opens.
+    fn ensure_tor_followed(inner: &Arc<Mutex<Inner>>) {
+        let network = {
+            let g = inner.lock().unwrap();
+            if !g.tor_kept.contains_key(&g.active) || g.tor_followed.contains(&g.active) { return; }
+            g.active.clone()
+        };
+        if modules().monero_node_module.effective_node(&network).is_ok() {
+            inner.lock().unwrap().tor_followed.insert(network);
         }
     }
 
@@ -504,7 +524,8 @@ impl MoneroWalletBackendModuleImpl {
 
     fn reactor_tick(inner: &Arc<Mutex<Inner>>, slow: bool) {
         Self::ensure_node_initialised(inner);
-        let core = modules().monero_wallet_core_module;
+        Self::ensure_tor_followed(inner);
+        let core = modules().phi_monero_wallet_core_module;
 
         // 1) Tracked jobs.
         let pending: Vec<(String, (String, String))> = {
@@ -556,7 +577,7 @@ impl MoneroWalletBackendModuleImpl {
                             else if m.network.is_empty() { m.network = g.active.clone(); }
                             if let Some(a) = res.get("address").and_then(Value::as_str) { m.address = a.into(); }
                             if let Some(v) = res.get("watchOnly").and_then(Value::as_bool) { m.view_only = v; }
-                            let _ = g.registry.upsert(&wallet, m).map_err(|e| eprintln!("monero_wallet_backend: registry persist failed: {e}"));
+                            let _ = g.registry.upsert(&wallet, m).map_err(|e| eprintln!("phi_monero_wallet_backend: registry persist failed: {e}"));
                         }
                         // Send jobs advance the send state machine.
                         if kind == "create_transaction" || kind == "commit_transaction" {
@@ -667,7 +688,7 @@ impl MoneroWalletBackendModuleImpl {
                 !g.automation.unsaved().is_empty() && Self::save_automation(&mut g).is_ok()
             };
             if saved_now {
-                eprintln!("monero_wallet_backend: automation.json written: the revoke is saved");
+                eprintln!("phi_monero_wallet_backend: automation.json written: the revoke is saved");
                 emit_automation_changed(&Self::automation_payload(inner));
             }
 
@@ -677,13 +698,13 @@ impl MoneroWalletBackendModuleImpl {
                 let mut g = inner.lock().unwrap();
                 let lapsed = g.automation.expire(now_secs());
                 if !lapsed.is_empty() {
-                    let _ = Self::save_automation(&mut g).map_err(|e| eprintln!("monero_wallet_backend: automation.json persist failed: {e}"));
+                    let _ = Self::save_automation(&mut g).map_err(|e| eprintln!("phi_monero_wallet_backend: automation.json persist failed: {e}"));
                 }
                 lapsed
             };
             if !lapsed.is_empty() {
                 for l in &lapsed {
-                    eprintln!("monero_wallet_backend: automation of {} by {} expired", l.wallet, l.module);
+                    eprintln!("phi_monero_wallet_backend: automation of {} by {} expired", l.wallet, l.module);
                     Self::cancel_payouts(inner, &l.wallet, &l.module);
                 }
                 emit_automation_changed(&Self::automation_payload(inner));
@@ -692,7 +713,7 @@ impl MoneroWalletBackendModuleImpl {
     }
 }
 
-impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
+impl PhiMoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
     fn on_context_ready(&self, ctx: &RustModuleContext) {
         let base = std::path::Path::new(&ctx.instance_persistence_path);
         {
@@ -702,6 +723,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             if let Ok(s) = std::fs::read_to_string(&sp) {
                 if let Ok(v) = serde_json::from_str::<Value>(&s) {
                     if let Some(n) = v.get("activeNetwork").and_then(Value::as_str) { if is_network(n) { g.active = n.into(); } }
+                    if let Some(k) = v.get("torUseKept") { g.tor_kept = serde_json::from_value(k.clone()).unwrap_or_default(); }
                 }
             }
             g.settings_path = Some(sp);
@@ -713,9 +735,9 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
         if rp.exists() {
             let mut r = self.roles.lock().unwrap();
             match std::fs::read_to_string(&rp).map_err(|e| e.to_string()).and_then(|t| r.read_saved(&t)) {
-                Ok(true) => eprintln!("monero_wallet_backend: {}", gate::Roles::former_app_note(&rp.display().to_string())),
+                Ok(true) => eprintln!("phi_monero_wallet_backend: {}", gate::Roles::former_app_note(&rp.display().to_string())),
                 Ok(false) => {}
-                Err(e) => { eprintln!("monero_wallet_backend: roles.json unreadable ({e}); both roles emptied"); let _ = r.configure("{}"); }
+                Err(e) => { eprintln!("phi_monero_wallet_backend: roles.json unreadable ({e}); both roles emptied"); let _ = r.configure("{}"); }
             }
         }
         // Grants from `automation.json`: absent → none; readable → those; unreadable → none, the
@@ -727,21 +749,21 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
                 match std::fs::read_to_string(&ap).map_err(|e| e.to_string()).and_then(|t| gate::Automation::from_saved(&t)) {
                     Ok(a) => {
                         for gr in a.grants() {
-                            eprintln!("monero_wallet_backend: automation of {} by {} ({}): HOT while it is open",
+                            eprintln!("phi_monero_wallet_backend: automation of {} by {} ({}): HOT while it is open",
                                       gr.wallet, gr.module, gr.scope.name());
                         }
                         for d in a.dropped() {
-                            eprintln!("monero_wallet_backend: automation of {} by {} dropped: {}; grant it again",
+                            eprintln!("phi_monero_wallet_backend: automation of {} by {} dropped: {}; grant it again",
                                       d.grant.wallet, d.grant.module, d.why);
                         }
                         let any_dropped = !a.dropped().is_empty();
                         g.automation = a;
                         // The file stops naming what is gone, so a restart does not bring it back.
                         if any_dropped {
-                            let _ = Self::save_automation(&mut g).map_err(|e| eprintln!("monero_wallet_backend: automation.json persist failed: {e}"));
+                            let _ = Self::save_automation(&mut g).map_err(|e| eprintln!("phi_monero_wallet_backend: automation.json persist failed: {e}"));
                         }
                     }
-                    Err(e) => eprintln!("monero_wallet_backend: automation.json unreadable ({e}); no automation granted"),
+                    Err(e) => eprintln!("phi_monero_wallet_backend: automation.json unreadable ({e}); no automation granted"),
                 }
             }
             g.automation_path = Some(ap);
@@ -796,7 +818,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
     fn set_active_network(&self, network: String) -> String {
         if !self.may_custody("set_active_network") { return not_authorized(); }
         if !is_network(&network) { return err(format!("unknown network: {network}")); }
-        let st = modules().monero_wallet_core_module.status().map(obj).unwrap_or(Value::Null);
+        let st = modules().phi_monero_wallet_core_module.status().map(obj).unwrap_or(Value::Null);
         if !can_change_network(&st) {
             return err("close the open wallet before switching networks");
         }
@@ -810,7 +832,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
     }
 
     fn list_wallets(&self) -> String {
-        let on_disk = modules().monero_wallet_core_module.list_wallets().map(Value::Array).unwrap_or(json!([]));
+        let on_disk = modules().phi_monero_wallet_core_module.list_wallets().map(Value::Array).unwrap_or(json!([]));
         let mut g = self.inner.lock().unwrap();
         // Discover files without guessing their network from the picker.
         if let Some(arr) = on_disk.as_array() {
@@ -876,7 +898,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
 
     fn forget_wallet(&self, name: String) -> String {
         if !self.may_custody("forget_wallet") { return not_authorized(); }
-        let core = modules().monero_wallet_core_module;
+        let core = modules().phi_monero_wallet_core_module;
         let st = core.status().map(obj).unwrap_or(Value::Null);
         {
             let g = self.inner.lock().unwrap();
@@ -899,13 +921,13 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
         // A forgotten wallet's grants go with it: a wallet restored later under the name is another.
         let mut grants_gone = false;
         if outcome.is_ok() {
-            let _ = g.registry.remove(&name).map_err(|e| eprintln!("monero_wallet_backend: registry persist failed: {e}"));
+            let _ = g.registry.remove(&name).map_err(|e| eprintln!("phi_monero_wallet_backend: registry persist failed: {e}"));
             g.automation.clear_dropped(&name);
             // A grant that ended is forgotten with the wallet, as one in force is.
             let ended = g.automation.clear_expired(&name, "");
             if !g.automation.revoke(&name, "").is_empty() || ended > 0 {
                 grants_gone = true;
-                let _ = Self::save_automation(&mut g).map_err(|e| eprintln!("monero_wallet_backend: automation.json persist failed: {e}"));
+                let _ = Self::save_automation(&mut g).map_err(|e| eprintln!("phi_monero_wallet_backend: automation.json persist failed: {e}"));
             }
         }
         let jid = format!("b{}", g.next_job); g.next_job += 1;
@@ -930,21 +952,21 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
 
     fn reveal_seed(&self, password: String) -> String {
         if !self.may_custody("reveal_seed") { return not_authorized(); }
-        match core_json(modules().monero_wallet_core_module.reveal_seed(&password)).and_then(unwrap_result) {
+        match core_json(modules().phi_monero_wallet_core_module.reveal_seed(&password)).and_then(unwrap_result) {
             Ok(v) => ok(v), Err(e) => err(e),
         }
     }
 
     fn reveal_view_key(&self, password: String) -> String {
         if !self.may_custody("reveal_view_key") { return not_authorized(); }
-        match core_json(modules().monero_wallet_core_module.reveal_view_key(&password)).and_then(unwrap_result) {
+        match core_json(modules().phi_monero_wallet_core_module.reveal_view_key(&password)).and_then(unwrap_result) {
             Ok(v) => ok(v), Err(e) => err(e),
         }
     }
 
     fn reveal_tx_key(&self, password: String, txid: String) -> String {
         if !self.may_custody("reveal_tx_key") { return not_authorized(); }
-        core_reply(modules().monero_wallet_core_module.reveal_tx_key(&password, &txid))
+        core_reply(modules().phi_monero_wallet_core_module.reveal_tx_key(&password, &txid))
     }
 
     fn job_status(&self, job_id: String) -> String {
@@ -958,7 +980,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
     }
 
     fn wallet_status(&self) -> String {
-        let mut st = modules().monero_wallet_core_module.status().map(obj).unwrap_or(json!({ "state": "unavailable" }));
+        let mut st = modules().phi_monero_wallet_core_module.status().map(obj).unwrap_or(json!({ "state": "unavailable" }));
         let g = self.inner.lock().unwrap();
         // Only when the engine answered with heights. A busy engine sends none at all, and a
         // percentage derived from their absence is a claim about a chain nobody read.
@@ -974,7 +996,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
     }
 
     fn balances(&self, account_index: i64) -> String {
-        let core = modules().monero_wallet_core_module;
+        let core = modules().phi_monero_wallet_core_module;
         // A failed read is NOT a zero balance, and the engine answers "" while it is busy
         // building. Either way, refuse rather than invent a number about someone's money.
         let (Ok(b), Ok(u)) = (core.balance(account_index), core.unlocked_balance(account_index)) else {
@@ -990,20 +1012,20 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
     }
 
     fn receive_info(&self, account_index: i64) -> String {
-        let core = modules().monero_wallet_core_module;
+        let core = modules().phi_monero_wallet_core_module;
         let addr = core.address(account_index, 0).unwrap_or_default();
         let subs = core.subaddresses(account_index).map(Value::Array).unwrap_or(json!([]));
         ok(json!({ "address": addr, "subaddresses": subs }))
     }
 
     fn create_subaddress(&self, account_index: i64, label: String) -> String {
-        match core_json(modules().monero_wallet_core_module.create_subaddress(account_index, &label)).and_then(unwrap_result) {
+        match core_json(modules().phi_monero_wallet_core_module.create_subaddress(account_index, &label)).and_then(unwrap_result) {
             Ok(v) => ok(v), Err(e) => err(e),
         }
     }
 
     fn set_subaddress_label(&self, account_index: i64, address_index: i64, label: String) -> String {
-        match core_json(modules().monero_wallet_core_module.set_subaddress_label(account_index, address_index, &label))
+        match core_json(modules().phi_monero_wallet_core_module.set_subaddress_label(account_index, address_index, &label))
             .and_then(unwrap_result)
         {
             Ok(v) => ok(v), Err(e) => err(e),
@@ -1013,7 +1035,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
     fn history(&self) -> String {
         // "no rows" and "could not ask" are different answers; only one of them is
         // "No transactions yet." on the user's screen.
-        match modules().monero_wallet_core_module.history() {
+        match modules().phi_monero_wallet_core_module.history() {
             Ok(rows) => ok(json!({ "rows": normalize_history(&Value::Array(rows)) })),
             Err(_) => err("the wallet engine did not answer"),
         }
@@ -1021,7 +1043,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
 
     fn address_valid(&self, address: String) -> bool {
         let network = self.current_network();
-        modules().monero_wallet_core_module.address_valid(&address, &network).unwrap_or(false)
+        modules().phi_monero_wallet_core_module.address_valid(&address, &network).unwrap_or(false)
     }
 
     fn node_health(&self) -> String {
@@ -1061,7 +1083,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
         let network = self.inner.lock().unwrap().active.clone();
         // wallet2 binds its daemon address at Wallet_init, so switching under an open wallet
         // would leave the engine talking to the old node while the config says otherwise.
-        let state = modules().monero_wallet_core_module.status().ok()
+        let state = modules().phi_monero_wallet_core_module.status().ok()
             .and_then(|s| s.get("state").and_then(|v| v.as_str().map(str::to_string)))
             .unwrap_or_default();
         if state != "no_wallet" && !state.is_empty() && state != "failed" {
@@ -1091,7 +1113,11 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
 
     fn tor_use(&self) -> String {
         let network = self.inner.lock().unwrap().active.clone();
-        modules().monero_node_module.tor_use(&network).unwrap_or_else(|e| err(format!("node module: {e:?}")))
+        let raw = match modules().monero_node_module.tor_use(&network) {
+            Ok(s) => s,
+            Err(e) => return err(format!("node module: {e:?}")),
+        };
+        model::with_kept_tor_use(&raw, &self.inner.lock().unwrap().tor_kept)
     }
 
     fn set_tor_use(&self, mode: String) -> String {
@@ -1100,7 +1126,29 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             return err("Close your open accounts to change this.");
         }
         let network = self.inner.lock().unwrap().active.clone();
-        modules().monero_node_module.set_tor_use(&network, &mode).unwrap_or_else(|e| err(format!("node module: {e:?}")))
+        let raw = match modules().monero_node_module.set_tor_use(&network, &mode) {
+            Ok(s) => s,
+            Err(e) => return err(format!("node module: {e:?}")),
+        };
+        if !model::node_refused(&raw) {
+            let mut g = self.inner.lock().unwrap();
+            if g.tor_kept.remove(&network).is_some() { Self::persist_settings(&g); }
+            return raw;
+        }
+        // The node module takes this only from Logos's own wallet. Keeping what it already uses
+        // needs no change there; anything else is refused, never passed off as stored.
+        let now = self.tor_use();
+        match model::keep_tor_use(&now, &mode) {
+            Ok(()) => {
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    g.tor_kept.insert(network, mode);
+                    Self::persist_settings(&g);
+                }
+                self.tor_use()
+            }
+            Err(e) => err(e),
+        }
     }
 
     fn set_local_sends(&self, via: String) -> String {
@@ -1109,13 +1157,17 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             return err("Close your open accounts to change this.");
         }
         let network = self.inner.lock().unwrap().active.clone();
-        modules().monero_node_module.set_local_sends(&network, &via).unwrap_or_else(|e| err(format!("node module: {e:?}")))
+        match modules().monero_node_module.set_local_sends(&network, &via) {
+            Ok(s) if model::node_refused(&s) => err("Logos's Monero node module doesn't let this wallet change where payments go."),
+            Ok(s) => s,
+            Err(e) => err(format!("node module: {e:?}")),
+        }
     }
 
     fn prepare_send(&self, send_json: String) -> String {
         if !self.may_request() { return not_authorized(); }
         // The engine refuses too; asking first gives the surface a code rather than a failed send.
-        let st = modules().monero_wallet_core_module.status().map(obj).unwrap_or(Value::Null);
+        let st = modules().phi_monero_wallet_core_module.status().map(obj).unwrap_or(Value::Null);
         if st.get("waitingForTor").and_then(Value::as_bool) == Some(true) {
             return json!({ "ok": false, "code": "waiting_for_tor",
                            "error": "You can send once the wallet has caught up and moved to Tor." }).to_string();
@@ -1197,7 +1249,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
         };
         emit_send_status_changed(&request_id, "cancelled");
         if let Some(h) = handle {
-            let _ = modules().monero_wallet_core_module.start_job("dispose_transaction", &map_of(json!({ "txHandle": h })));
+            let _ = modules().phi_monero_wallet_core_module.start_job("dispose_transaction", &map_of(json!({ "txHandle": h })));
         }
         ok(json!({ "requestId": request_id }))
     }
@@ -1227,7 +1279,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             }
             grant
         };
-        eprintln!("monero_wallet_backend: automation of {} granted to {} ({}): HOT while it is open",
+        eprintln!("phi_monero_wallet_backend: automation of {} granted to {} ({}): HOT while it is open",
                   grant.wallet, grant.module, grant.scope.name());
         emit_automation_changed(&Self::automation_payload(&self.inner));
         ok(json!({ "grant": grant.to_json() }))
@@ -1253,7 +1305,7 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
         };
         let cancelled = Self::cancel_payouts(&self.inner, &wallet, &module);
         if !gone.is_empty() || ended_gone || (retried && saved.is_ok()) {
-            for gr in &gone { eprintln!("monero_wallet_backend: automation of {} by {} revoked", gr.wallet, gr.module); }
+            for gr in &gone { eprintln!("phi_monero_wallet_backend: automation of {} by {} revoked", gr.wallet, gr.module); }
             emit_automation_changed(&Self::automation_payload(&self.inner));
         }
         let mut reply = json!({ "revoked": gone.iter().map(gate::Grant::to_json).collect::<Vec<_>>(), "cancelled": cancelled });
@@ -1273,12 +1325,12 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
 
     fn tx_key(&self, wallet: String, txid: String) -> String {
         if !self.may_automate("tx_key", &wallet) { return not_authorized(); }
-        core_reply(modules().monero_wallet_core_module.reveal_tx_key_unlocked(&wallet, &txid))
+        core_reply(modules().phi_monero_wallet_core_module.reveal_tx_key_unlocked(&wallet, &txid))
     }
 
     fn received_outputs(&self, wallet: String) -> String {
         if !self.may_automate("received_outputs", &wallet) { return not_authorized(); }
-        match core_json(modules().monero_wallet_core_module.received_outputs_unlocked(&wallet)).and_then(unwrap_result) {
+        match core_json(modules().phi_monero_wallet_core_module.received_outputs_unlocked(&wallet)).and_then(unwrap_result) {
             Ok(v) => ok(json!({ "outputs": v })),
             Err(e) => err(e),
         }
@@ -1286,22 +1338,22 @@ impl MoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
 
     fn signed_key_images(&self, wallet: String) -> String {
         if !self.may_automate("signed_key_images", &wallet) { return not_authorized(); }
-        core_reply(modules().monero_wallet_core_module.export_signed_key_images_unlocked(&wallet, true))
+        core_reply(modules().phi_monero_wallet_core_module.export_signed_key_images_unlocked(&wallet, true))
     }
 
     fn sign_message(&self, wallet: String, address: String, message: String) -> String {
         if !self.may_automate("sign_message", &wallet) { return not_authorized(); }
-        core_reply(modules().monero_wallet_core_module.sign_message_unlocked(&wallet, &message, &address))
+        core_reply(modules().phi_monero_wallet_core_module.sign_message_unlocked(&wallet, &message, &address))
     }
 
     fn view_secret(&self, wallet: String) -> String {
         if !self.may_automate("view_secret", &wallet) { return not_authorized(); }
-        core_reply(modules().monero_wallet_core_module.reveal_view_key_unlocked(&wallet))
+        core_reply(modules().phi_monero_wallet_core_module.reveal_view_key_unlocked(&wallet))
     }
 
     fn prepare_payout(&self, wallet: String, send_json: String) -> String {
         if !self.may_automate("prepare_payout", &wallet) { return not_authorized(); }
-        let st = modules().monero_wallet_core_module.status().map(obj).unwrap_or(Value::Null);
+        let st = modules().phi_monero_wallet_core_module.status().map(obj).unwrap_or(Value::Null);
         if st.get("waitingForTor").and_then(Value::as_bool) == Some(true) {
             return json!({ "ok": false, "code": "waiting_for_tor",
                            "error": "You can send once the wallet has caught up and moved to Tor." }).to_string();

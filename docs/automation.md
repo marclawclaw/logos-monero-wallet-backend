@@ -9,7 +9,7 @@ how it moves to Logos core's per-method capability grants before mainnet.
 A node module such as zXMR's `zxmr_module` runs an operator's Monero duties unattended: it proves
 the reserve wallet's payments (transaction keys), lists its outputs with their key images, signs
 key images and messages with its keys, reveals its view key, and pays redemptions and handovers.
-Today it calls `monero_wallet_core_module` directly and needs the wallet password for most of it.
+Today it calls `phi_monero_wallet_core_module` directly and needs the wallet password for most of it.
 The automation path lets it do the same through this backend, without the password, on one
 wallet, for as long as the person who holds that wallet allows.
 
@@ -17,7 +17,7 @@ wallet, for as long as the person who holds that wallet allows.
 
 | role | who | may |
 |---|---|---|
-| custodian | `custodians` (default `monero_wallet_ui_backend`, the wallet app) | open, create, restore, change password, reveal, network and node settings, forget, **grant and revoke automation**, and every automation call on any open wallet |
+| custodian | `custodians` (default `phi_monero_wallet_ui_backend`, the wallet app) | open, create, restore, change password, reveal, network and node settings, forget, **grant and revoke automation**, and every automation call on any open wallet |
 | approver | `approvers` (default the wallet app) | `confirm_send` any send |
 | requester | any named module | `prepare_send`, and `cancel_send` its own |
 | **automation** | a module named in a grant, **per wallet** | the automation calls on that wallet; with payouts, `confirm_send` its own payouts |
@@ -76,7 +76,7 @@ The engine checks the password on `revealViewKey`, `revealTxKey`, `exportSignedK
 `signMessage`. marclawclaw's fork of it (branch `automation`) adds `…Unlocked(wallet, …)` forms of
 those and of `receivedOutputs`, which:
 
-- answer `monero_wallet_backend` only, by the caller identity the host reports
+- answer `phi_monero_wallet_backend` only, by the caller identity the host reports
   (`logos::currentCaller()`); the host and every other module get `not authorized`;
 - act only on `wallet`, the wallet open now, checked under the engine's wallet lock, so a wallet
   closed or swapped between the backend's check and the call is refused, not read.
@@ -140,8 +140,8 @@ module that wants to misbehave, because of what is still open around it:
    `history` and `listWallets` check no caller. The password forms of the reveal and sign calls
    check the password, not the caller, so a module that has the password can use them.
    **Spending is not open any more.** With the engine at the revision below (its commit "Only
-   monero_wallet_backend may build, send or delete"), `create_transaction`,
-   `commit_transaction`, `dispose_transaction` and `deleteWallet` answer `monero_wallet_backend`
+   phi_monero_wallet_backend may build, send or delete"), `create_transaction`,
+   `commit_transaction`, `dispose_transaction` and `deleteWallet` answer `phi_monero_wallet_backend`
    only, by the caller the host reports, as the `…Unlocked` calls do, so no other module can
    build or relay a transaction past the backend's approver. They took no password once a wallet
    was open and checked no caller before that, so before it **any module could spend from an open
@@ -155,7 +155,7 @@ module that wants to misbehave, because of what is still open around it:
    automation, or open wallets whose passwords it has.
 3. **Roles and grants are self-declared module names.** The backend and the engine trust the
    name the host reports for the caller. A module installed under another's name is that
-   module. The engine's `…Unlocked` calls trust that the caller named `monero_wallet_backend`
+   module. The engine's `…Unlocked` calls trust that the caller named `phi_monero_wallet_backend`
    is this backend.
 4. `automation.json` is a plain file in the backend's instance directory. Anything that can
    write there can grant.
@@ -228,7 +228,7 @@ enforced by the Runtime. The migration:
   instance alone. That closes item 1, and with it the engine's own caller check, which then
   becomes defence in depth.
 - **The wallet app is the consent path.** Active policy lets only the wallet app's backend
-  (`monero_wallet_ui_backend`) issue grants on the automation interface. The person sees the
+  (`phi_monero_wallet_ui_backend`) issue grants on the automation interface. The person sees the
   hot-wallet warning and confirms there before the app calls `issue_grant`, and Revoke calls
   `revoke_grant`. Under §6, the authority to call `issue_grant` does not itself permit a
   grant; policy must allow that issuer to issue that scope to that target.

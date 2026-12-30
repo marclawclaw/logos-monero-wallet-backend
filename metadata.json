@@ -1,22 +1,22 @@
 {
-  "name": "monero_wallet_backend",
-  "display_name": "Monero Wallet Backend",
+  "name": "phi_monero_wallet_backend",
+  "display_name": "φ Monero Wallet Backend",
   "version": "0.3.0",
   "type": "core",
   "interface": "cdylib",
   "concurrency": "multi",
   "category": "wallet",
-  "description": "Monero wallet coordinator: wallet registry, sync poller, balances and history, send orchestration (build → review → broadcast). Holds no key material.",
+  "description": "marclawclaw's fork. Monero wallet coordinator: wallet registry, sync poller, balances and history, send orchestration (build → review → broadcast). Holds no key material.",
   "author": "Logos Core Team",
-  "main": "monero_wallet_backend_plugin",
+  "main": "phi_monero_wallet_backend_plugin",
   "dependencies": [
-    { "name": "monero_wallet_core_module", "version": "~0.3.0" },
+    { "name": "phi_monero_wallet_core_module", "version": "~0.3.0" },
     { "name": "monero_node_module", "version": "~0.2.0" }
   ],
   "include": [],
   "capabilities": [],
   "codegen": {
-    "rust": { "crate": "rust-lib", "trait": "MoneroWalletBackendModule", "source": "src/glue.rs" }
+    "rust": { "crate": "rust-lib", "trait": "PhiMoneroWalletBackendModule", "source": "src/glue.rs" }
   },
   "nix": {
     "external_libraries": [],
