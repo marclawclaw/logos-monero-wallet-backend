@@ -13,7 +13,7 @@
     # the automation path serves, and the build, commit and delete calls only this module may make;
     # see docs/automation.md.
     monero_wallet_core_module = {
-      url = "github:marclawclaw/logos-monero-wallet-core-module/f40ff07cec415c668cd11f183dd12cc7c150d4e3";
+      url = "github:marclawclaw/logos-monero-wallet-core-module/b71cccfbba93ffce55dd9ab091440fbb35c167aa";
       inputs.logos-module-builder.follows = "logos-module-builder";
       inputs.monero_node_module.follows = "monero_node_module";
     };
