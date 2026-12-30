@@ -70,6 +70,12 @@ your open accounts to change this."). `wallet_status` carries the engine's `torU
 `onTor` and `waitingForTor`; while `waitingForTor` is true (`identifying` before the move to Tor,
 or a Tor route waiting for Tor), `prepare_send` answers `{ ok: false, code: "waiting_for_tor" }`.
 
+Logos's node module takes this setting only from Logos's own wallet backend, so it refuses this
+fork. `set_tor_use` then keeps the mode already in use (saved here, and reported by `tor_use()` as
+chosen with `torUseFixed: true`) and refuses any other. `set_local_sends` is refused too, and the
+node module isn't told when this fork's wallet is open; this backend still refuses changes then.
+This goes once Logos Core has grants.
+
 **Sending payments** with your own node is the node module's setting too, per network:
 `set_local_sends(via)` stores `servers` (a public node over Tor) or `node` for the active network,
 a custodian method refused while a wallet is open. `tor_use()` and `node_health()` carry it as

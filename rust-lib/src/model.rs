@@ -379,6 +379,40 @@ impl Sends {
     }
 }
 
+/// Per network, the "Use Tor for" mode the person kept although the node module would not let this
+/// wallet store it.
+pub type TorKept = std::collections::BTreeMap<String, String>;
+
+/// Whether the node module refused the caller, rather than the value or the moment.
+pub fn node_refused(reply: &str) -> bool {
+    serde_json::from_str::<Value>(reply)
+        .is_ok_and(|v| v["ok"] == json!(false) && v["error"] == json!("not authorized"))
+}
+
+/// The node module's `tor_use` reply, marked chosen and fixed where the person kept that very mode.
+/// A mode another app has changed since is asked about again.
+pub fn with_kept_tor_use(reply: &str, kept: &TorKept) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(reply) else { return reply.into() };
+    let same = v["ok"] == json!(true) && v["torUseChosen"] == json!(false)
+        && v["network"].as_str().and_then(|n| kept.get(n)).is_some_and(|m| v["torUse"] == json!(m));
+    if !same { return reply.into(); }
+    (v["torUseChosen"], v["torUseFixed"]) = (json!(true), json!(true));
+    v.to_string()
+}
+
+/// Whether `mode` can be kept, given the node module's `tor_use` reply: only the mode in use.
+pub fn keep_tor_use(now: &str, mode: &str) -> Result<(), String> {
+    let v: Value = serde_json::from_str(now).unwrap_or(Value::Null);
+    let in_use = match v["torUse"].as_str() {
+        Some(m) if m == mode => return Ok(()),
+        Some("all") => "Everything",
+        Some("identifying") => "Only what identifies you",
+        Some("none") => "Nothing",
+        _ => return Err("The node module did not say what Tor is used for.".into()),
+    };
+    Err(format!("Logos's Monero node module doesn't let this wallet change Use Tor for. It stays on \"{in_use}\"."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +670,23 @@ mod tests {
         assert_eq!(s.all_json()[0]["requester"], "muster", "and so does a headless approver listing sends");
         s.get_mut(&rid).unwrap().state = SendState::Cancelled;
         assert!(s.begin(json!({}), "").is_err(), "an unnamed requester is refused");
+    }
+
+    #[test]
+    fn a_tor_use_the_node_module_wont_store_is_kept_only_as_it_is() {
+        let now = r#"{"ok":true,"network":"stagenet","torUse":"identifying","torUseChosen":false,"existing":false}"#;
+        assert!(node_refused(r#"{"ok":false,"error":"not authorized"}"#));
+        assert!(!node_refused(r#"{"ok":false,"error":"Close your open accounts to change this."}"#) && !node_refused(now));
+        assert_eq!(keep_tor_use(now, "identifying"), Ok(()));
+        assert!(keep_tor_use(now, "all").unwrap_err().contains("stays on \"Only what identifies you\""));
+        assert!(keep_tor_use(r#"{"ok":false}"#, "all").is_err());
+
+        let kept = TorKept::from([("stagenet".into(), "identifying".into())]);
+        let v: Value = serde_json::from_str(&with_kept_tor_use(now, &kept)).unwrap();
+        assert_eq!((&v["torUseChosen"], &v["torUseFixed"], &v["torUse"]), (&json!(true), &json!(true), &json!("identifying")));
+        // Another network, a mode changed since, or a choice the node module holds: as it answered.
+        for other in [now.replace("stagenet", "mainnet"), now.replace("identifying", "none"), now.replace("Chosen\":false", "Chosen\":true")] {
+            assert_eq!(with_kept_tor_use(&other, &kept), other);
+        }
     }
 }

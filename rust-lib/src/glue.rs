@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::gate;
+use crate::{gate, model};
 use crate::model::{can_change_network, effective_network, forget_refusal, format_xmr, is_network, normalize_history, parse_xmr, payout_refusal, Payout, Registry, SendState, Sends, WalletMeta, NETWORKS};
 
 pub trait PhiMoneroWalletBackendModule: Send + Sync + 'static {
@@ -98,9 +98,11 @@ pub trait PhiMoneroWalletBackendModule: Send + Sync + 'static {
     /// Refused while a wallet is open, because wallet2 binds its daemon at init.
     fn set_node_config(&self, config_json: String) -> String;
     /// The active network's "Use Tor for", from the node module: `{ ok, network, torUse:
-    /// all|identifying|none, torUseChosen, existing }`.
+    /// all|identifying|none, torUseChosen, existing }`. `torUseChosen` is also true where the person
+    /// kept a setting the node module would not let this wallet store, then with `torUseFixed: true`.
     fn tor_use(&self) -> String;
     /// CUSTODIAN. Store the user's choice for the active network; refused while a wallet is open.
+    /// Where the node module refuses this wallet, the mode already in use is kept, any other refused.
     fn set_tor_use(&self, mode: String) -> String;
     /// CUSTODIAN. With your own node, where the active network's payments go: `servers` (a public
     /// node over Tor) or `node`. `{ ok, network, localSends, localSendsChosen,
@@ -223,6 +225,11 @@ struct Inner {
     last_sync: Value,
     last_balance: (String, String),
     node_ready: bool,
+    /// Networks where the person kept a "Use Tor for" the node module would not let us store: the
+    /// mode they kept. Saved in `settings.json`.
+    tor_kept: model::TorKept,
+    /// Networks whose Tor route was asked for in this run, for `tor_kept`.
+    tor_followed: std::collections::BTreeSet<String>,
     /// Automation grants, and where they are saved (`automation.json`).
     automation: gate::Automation,
     automation_path: Option<std::path::PathBuf>,
@@ -241,7 +248,7 @@ impl Default for MoneroWalletBackendModuleImpl {
                 registry: Registry::new(None), settings_path: None, active: "stagenet".into(),
                 jobs: HashMap::new(), next_job: 1, sends: Sends::default(),
                 last_state: String::new(), last_sync: Value::Null, last_balance: (String::new(), String::new()),
-                node_ready: false,
+                node_ready: false, tor_kept: Default::default(), tor_followed: Default::default(),
                 automation: gate::Automation::default(), automation_path: None,
             })),
             reactor: Mutex::new(None),
@@ -436,7 +443,7 @@ impl MoneroWalletBackendModuleImpl {
     fn persist_settings(g: &Inner) {
         if let Some(p) = g.settings_path.as_ref() {
             let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, json!({ "activeNetwork": g.active }).to_string()).is_ok() {
+            if std::fs::write(&tmp, json!({ "activeNetwork": g.active, "torUseKept": g.tor_kept }).to_string()).is_ok() {
                 let _ = std::fs::rename(&tmp, p).map_err(|e| eprintln!("phi_monero_wallet_backend: settings persist failed: {e}"));
             }
         }
@@ -458,6 +465,19 @@ impl MoneroWalletBackendModuleImpl {
             }
             Some("configured") => inner.lock().unwrap().node_ready = true,
             _ => {}
+        }
+    }
+
+    /// A node module that stored the choice follows Tor from then on; for one we could only keep,
+    /// asking for the route does the same, so the node is checked over Tor before a wallet opens.
+    fn ensure_tor_followed(inner: &Arc<Mutex<Inner>>) {
+        let network = {
+            let g = inner.lock().unwrap();
+            if !g.tor_kept.contains_key(&g.active) || g.tor_followed.contains(&g.active) { return; }
+            g.active.clone()
+        };
+        if modules().monero_node_module.effective_node(&network).is_ok() {
+            inner.lock().unwrap().tor_followed.insert(network);
         }
     }
 
@@ -504,6 +524,7 @@ impl MoneroWalletBackendModuleImpl {
 
     fn reactor_tick(inner: &Arc<Mutex<Inner>>, slow: bool) {
         Self::ensure_node_initialised(inner);
+        Self::ensure_tor_followed(inner);
         let core = modules().phi_monero_wallet_core_module;
 
         // 1) Tracked jobs.
@@ -702,6 +723,7 @@ impl PhiMoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             if let Ok(s) = std::fs::read_to_string(&sp) {
                 if let Ok(v) = serde_json::from_str::<Value>(&s) {
                     if let Some(n) = v.get("activeNetwork").and_then(Value::as_str) { if is_network(n) { g.active = n.into(); } }
+                    if let Some(k) = v.get("torUseKept") { g.tor_kept = serde_json::from_value(k.clone()).unwrap_or_default(); }
                 }
             }
             g.settings_path = Some(sp);
@@ -1091,7 +1113,11 @@ impl PhiMoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
 
     fn tor_use(&self) -> String {
         let network = self.inner.lock().unwrap().active.clone();
-        modules().monero_node_module.tor_use(&network).unwrap_or_else(|e| err(format!("node module: {e:?}")))
+        let raw = match modules().monero_node_module.tor_use(&network) {
+            Ok(s) => s,
+            Err(e) => return err(format!("node module: {e:?}")),
+        };
+        model::with_kept_tor_use(&raw, &self.inner.lock().unwrap().tor_kept)
     }
 
     fn set_tor_use(&self, mode: String) -> String {
@@ -1100,7 +1126,29 @@ impl PhiMoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             return err("Close your open accounts to change this.");
         }
         let network = self.inner.lock().unwrap().active.clone();
-        modules().monero_node_module.set_tor_use(&network, &mode).unwrap_or_else(|e| err(format!("node module: {e:?}")))
+        let raw = match modules().monero_node_module.set_tor_use(&network, &mode) {
+            Ok(s) => s,
+            Err(e) => return err(format!("node module: {e:?}")),
+        };
+        if !model::node_refused(&raw) {
+            let mut g = self.inner.lock().unwrap();
+            if g.tor_kept.remove(&network).is_some() { Self::persist_settings(&g); }
+            return raw;
+        }
+        // The node module takes this only from Logos's own wallet. Keeping what it already uses
+        // needs no change there; anything else is refused, never passed off as stored.
+        let now = self.tor_use();
+        match model::keep_tor_use(&now, &mode) {
+            Ok(()) => {
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    g.tor_kept.insert(network, mode);
+                    Self::persist_settings(&g);
+                }
+                self.tor_use()
+            }
+            Err(e) => err(e),
+        }
     }
 
     fn set_local_sends(&self, via: String) -> String {
@@ -1109,7 +1157,11 @@ impl PhiMoneroWalletBackendModule for MoneroWalletBackendModuleImpl {
             return err("Close your open accounts to change this.");
         }
         let network = self.inner.lock().unwrap().active.clone();
-        modules().monero_node_module.set_local_sends(&network, &via).unwrap_or_else(|e| err(format!("node module: {e:?}")))
+        match modules().monero_node_module.set_local_sends(&network, &via) {
+            Ok(s) if model::node_refused(&s) => err("Logos's Monero node module doesn't let this wallet change where payments go."),
+            Ok(s) => s,
+            Err(e) => err(format!("node module: {e:?}")),
+        }
     }
 
     fn prepare_send(&self, send_json: String) -> String {
