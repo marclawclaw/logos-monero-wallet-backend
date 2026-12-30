@@ -509,10 +509,10 @@ mod tests {
     #[test]
     fn only_one_send_in_flight_at_a_time() {
         let mut s = Sends::default();
-        let a = s.begin(json!({}), "monero_wallet_ui").unwrap();
-        assert!(s.begin(json!({}), "monero_wallet_ui").is_err(), "second prepare must be refused while the first is open");
+        let a = s.begin(json!({}), "phi_monero_wallet_ui").unwrap();
+        assert!(s.begin(json!({}), "phi_monero_wallet_ui").is_err(), "second prepare must be refused while the first is open");
         s.get_mut(&a).unwrap().state = SendState::Cancelled;
-        assert!(s.begin(json!({}), "monero_wallet_ui").is_ok());
+        assert!(s.begin(json!({}), "phi_monero_wallet_ui").is_ok());
     }
 
     #[test]
@@ -520,7 +520,7 @@ mod tests {
         // The distinction is the whole point: "failed" tells the user nothing was sent, which
         // is a claim nobody can make once commit() has been entered and the process is gone.
         let mut s = Sends::default();
-        let rid = s.begin(json!({ "address": "5B", "amount": "1" }), "monero_wallet_ui").unwrap();
+        let rid = s.begin(json!({ "address": "5B", "amount": "1" }), "phi_monero_wallet_ui").unwrap();
         s.get_mut(&rid).unwrap().state = SendState::Unknown("engine stopped while broadcasting".into());
         let st = s.status_json(&rid);
         assert_eq!(st["state"], "unknown");
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn a_stale_preview_expires_instead_of_committing() {
         let mut s = Sends::default();
-        let a = s.begin(json!({}), "monero_wallet_ui").unwrap();
+        let a = s.begin(json!({}), "phi_monero_wallet_ui").unwrap();
         let r = s.get_mut(&a).unwrap();
         r.state = SendState::Previewed;
         r.prepared_at = Some(Instant::now() - PREVIEW_TTL - Duration::from_secs(1));
@@ -597,9 +597,9 @@ mod tests {
         assert_eq!(s.status_json(&rid)["payout"], true);
         assert_eq!(s.status_json(&rid)["wallet"], "reserve");
         assert_eq!(s.all_json()[0]["wallet"], "reserve");
-        assert!(s.begin(json!({}), "monero_wallet_ui_backend").is_err(), "a payout holds the one send slot like any send");
+        assert!(s.begin(json!({}), "phi_monero_wallet_ui_backend").is_err(), "a payout holds the one send slot like any send");
         s.get_mut(&rid).unwrap().state = SendState::Cancelled;
-        let plain = s.begin(json!({}), "monero_wallet_ui_backend").unwrap();
+        let plain = s.begin(json!({}), "phi_monero_wallet_ui_backend").unwrap();
         assert_eq!(s.status_json(&plain)["payout"], false, "a plain send is not a payout");
         assert_eq!(s.status_json(&plain)["wallet"], Value::Null);
         s.get_mut(&plain).unwrap().state = SendState::Cancelled;

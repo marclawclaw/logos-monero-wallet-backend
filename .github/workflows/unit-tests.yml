@@ -1,4 +1,4 @@
-name: monero_wallet_backend Unit Tests
+name: phi_monero_wallet_backend Unit Tests
 
 # The money model and the role gate, run on every change. `--no-default-features` drops the
 # logos_module glue (and the logos-rust-sdk path dep), so this is plain cargo — no nix, no SDK

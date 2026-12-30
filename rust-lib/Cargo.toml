@@ -1,8 +1,8 @@
 [package]
-name = "monero_wallet_backend"
+name = "phi_monero_wallet_backend"
 version = "0.3.0"
 edition = "2021"
-description = "Logos monero_wallet_backend — Monero wallet coordinator."
+description = "Logos phi_monero_wallet_backend — Monero wallet coordinator."
 rust-version = "1.89"
 
 [workspace]

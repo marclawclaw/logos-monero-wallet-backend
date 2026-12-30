@@ -530,12 +530,12 @@
     "logos-monero-nix_2": {
       "inputs": {
         "logos-nix": [
-          "monero_wallet_core_module",
+          "phi_monero_wallet_core_module",
           "logos-module-builder",
           "logos-nix"
         ],
         "nixpkgs": [
-          "monero_wallet_core_module",
+          "phi_monero_wallet_core_module",
           "logos-module-builder",
           "nixpkgs"
         ]
@@ -1458,31 +1458,6 @@
         "type": "github"
       }
     },
-    "monero_wallet_core_module": {
-      "inputs": {
-        "logos-module-builder": [
-          "logos-module-builder"
-        ],
-        "logos-monero-nix": "logos-monero-nix_2",
-        "monero_node_module": [
-          "monero_node_module"
-        ]
-      },
-      "locked": {
-        "lastModified": 1797736723,
-        "narHash": "sha256-OF6HngCl5dTExFDQxL1rWq9TYfmcCPxZr7zjpYICv7E=",
-        "owner": "marclawclaw",
-        "repo": "logos-monero-wallet-core-module",
-        "rev": "b71cccfbba93ffce55dd9ab091440fbb35c167aa",
-        "type": "github"
-      },
-      "original": {
-        "owner": "marclawclaw",
-        "repo": "logos-monero-wallet-core-module",
-        "rev": "b71cccfbba93ffce55dd9ab091440fbb35c167aa",
-        "type": "github"
-      }
-    },
     "monerod_module": {
       "inputs": {
         "logos-module-builder": [
@@ -2239,11 +2214,36 @@
         "type": "github"
       }
     },
+    "phi_monero_wallet_core_module": {
+      "inputs": {
+        "logos-module-builder": [
+          "logos-module-builder"
+        ],
+        "logos-monero-nix": "logos-monero-nix_2",
+        "monero_node_module": [
+          "monero_node_module"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798623145,
+        "narHash": "sha256-Rt6JGL8f1vyACNrBEIpq0zuYpfBWWejUiIn8vKQsxE4=",
+        "owner": "marclawclaw",
+        "repo": "logos-monero-wallet-core-module",
+        "rev": "d3317d8beadf138665ed7d6d7623fa9da1a4ec33",
+        "type": "github"
+      },
+      "original": {
+        "owner": "marclawclaw",
+        "repo": "logos-monero-wallet-core-module",
+        "rev": "d3317d8beadf138665ed7d6d7623fa9da1a4ec33",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "logos-module-builder": "logos-module-builder",
         "monero_node_module": "monero_node_module",
-        "monero_wallet_core_module": "monero_wallet_core_module"
+        "phi_monero_wallet_core_module": "phi_monero_wallet_core_module"
       }
     },
     "rust-overlay": {

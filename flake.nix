@@ -1,5 +1,5 @@
 {
-  description = "Logos monero_wallet_backend — Monero wallet coordinator (registry, sync, balances, history, send orchestration).";
+  description = "Logos phi_monero_wallet_backend — Monero wallet coordinator (registry, sync, balances, history, send orchestration).";
 
   inputs = {
     logos-module-builder.url = "github:logos-co/logos-module-builder";
@@ -12,8 +12,8 @@
     # marclawclaw's fork, branch automation: the password-free calls (revealTxKeyUnlocked, ...)
     # the automation path serves, and the build, commit and delete calls only this module may make;
     # see docs/automation.md.
-    monero_wallet_core_module = {
-      url = "github:marclawclaw/logos-monero-wallet-core-module/b71cccfbba93ffce55dd9ab091440fbb35c167aa";
+    phi_monero_wallet_core_module = {
+      url = "github:marclawclaw/logos-monero-wallet-core-module/d3317d8beadf138665ed7d6d7623fa9da1a4ec33";
       inputs.logos-module-builder.follows = "logos-module-builder";
       inputs.monero_node_module.follows = "monero_node_module";
     };
