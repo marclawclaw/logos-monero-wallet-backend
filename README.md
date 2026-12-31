@@ -1,5 +1,13 @@
 # logos-monero-wallet-backend
 
+> This is a fork of
+> [logos-co/logos-monero-wallet-backend](https://github.com/logos-co/logos-monero-wallet-backend),
+> used by [zXMR](https://github.com/marclawclaw/zxmr). zXMR's changes are on the
+> [`automation`](https://github.com/marclawclaw/logos-monero-wallet-backend/tree/automation)
+> branch, not on this one. [Why we use
+> forks](https://github.com/marclawclaw/zxmr#why-we-use-forks) says what we added and when we can
+> drop it.
+
 `monero_wallet_backend` — the Monero wallet family's coordinator. It sits between the wallet
 surfaces (one GUI, one headless CLI) and the engine (`monero_wallet_core_module`): keeps the wallet registry, drives the
 engine's tickets, polls sync and balances into events, normalises history, and orchestrates a
